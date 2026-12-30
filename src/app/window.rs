@@ -286,10 +286,12 @@ impl Window {
                     }
                 }
             }
-            Ev::Source(id, url, new_doc) => {
-                if new_doc {
-                    if let Some(i) = self.tab_with_view(id) {
-                        self.tabs[i].set_url(url);
+            // Navigasi dalam dokumen yang sama (SPA) juga mengubah alamat.
+            Ev::Source(id, url, _) => {
+                if let Some(i) = self.tab_with_view(id) {
+                    self.tabs[i].set_url(url);
+                    if i == self.active {
+                        self.invalidate();
                     }
                 }
             }
