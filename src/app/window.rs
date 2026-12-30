@@ -157,7 +157,8 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = client_xy(hwnd, lp);
+                // Berbeda dari WM_NCHITTEST, lParam di sini sudah koordinat client.
+                let (x, y) = point(lp);
                 match self.shell.hit_test(x as f32, y as f32) {
                     Some(ShellHit::UrlBar) => self.start_url_edit(),
                     Some(ShellHit::Back) => {
@@ -176,23 +177,34 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_CHAR if self.shell.is_editing() => {
-                if let Some(ch) = char::from_u32(_wp.0 as u32) {
+                // Enter/Backspace/Esc juga mengirim WM_CHAR (karakter kontrol).
+                if let Some(ch) = char::from_u32(_wp.0 as u32).filter(|c| !c.is_control()) {
                     self.url_buffer.push(ch);
+                    self.invalidate();
                 }
                 Some(LRESULT(0))
             }
             WM_KEYDOWN if self.shell.is_editing() => {
                 if _wp.0 == VK_RETURN.0 as usize {
-                    let url = self.url_buffer.trim().to_string();
-                    if !url.is_empty() {
+                    if let Some(url) = to_url(&self.url_buffer) {
                         if let Some(id) = self.active_view() {
                             self.mesin.go(id, &url);
                         }
                     }
                     self.stop_url_edit();
+                } else if _wp.0 == VK_ESCAPE.0 as usize {
+                    self.stop_url_edit();
                 } else if _wp.0 == VK_BACK.0 as usize {
                     self.url_buffer.pop();
+                    self.invalidate();
                 }
+                Some(LRESULT(0))
+            }
+            // Fokus pindah (klik halaman, Alt+Tab): batal tanpa merebut fokus balik.
+            WM_KILLFOCUS if self.shell.is_editing() => {
+                self.shell.set_editing(false);
+                self.url_buffer.clear();
+                self.invalidate();
                 Some(LRESULT(0))
             }
             WM_PAINT => {
@@ -274,10 +286,12 @@ impl Window {
                     }
                 }
             }
-            Ev::Source(id, url, new_doc) => {
-                if new_doc {
-                    if let Some(i) = self.tab_with_view(id) {
-                        self.tabs[i].set_url(url);
+            // Navigasi dalam dokumen yang sama (SPA) juga mengubah alamat.
+            Ev::Source(id, url, _) => {
+                if let Some(i) = self.tab_with_view(id) {
+                    self.tabs[i].set_url(url);
+                    if i == self.active {
+                        self.invalidate();
                     }
                 }
             }
@@ -387,6 +401,8 @@ impl Window {
         self.url_buffer = url;
         self.shell.set_editing(true);
         self.invalidate();
+        // Webview memegang fokus keyboard; klik di parent tidak memindahkannya.
+        let _ = unsafe { SetFocus(Some(self.hwnd)) };
     }
 
     fn stop_url_edit(&mut self) {
@@ -457,8 +473,24 @@ impl Window {
     }
 }
 
+/// Input address bar → URL untuk `Navigate`; tanpa skema dianggap https.
+fn to_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let has_scheme = lower.contains("://")
+        || ["about:", "data:"].iter().any(|p| lower.starts_with(p));
+    Some(if has_scheme { s.to_string() } else { format!("https://{s}") })
+}
+
+fn point(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+}
+
 fn client_xy(hwnd: HWND, l: LPARAM) -> (i32, i32) {
-    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    let (x, y) = point(l);
     let mut p = POINT { x, y };
     unsafe { let _ = ScreenToClient(hwnd, &mut p); }
     (p.x, p.y)
@@ -486,4 +518,22 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_url;
+
+    #[test]
+    fn adds_https_when_scheme_is_missing() {
+        assert_eq!(to_url(" bing.com ").as_deref(), Some("https://bing.com"));
+        assert_eq!(to_url("localhost:8080").as_deref(), Some("https://localhost:8080"));
+    }
+
+    #[test]
+    fn keeps_existing_scheme_and_rejects_blank() {
+        assert_eq!(to_url("HTTP://a.test").as_deref(), Some("HTTP://a.test"));
+        assert_eq!(to_url("about:blank").as_deref(), Some("about:blank"));
+        assert_eq!(to_url("   "), None);
+    }
 }
