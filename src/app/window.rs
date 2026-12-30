@@ -146,6 +146,13 @@ impl Window {
             WM_SIZE => {
                 self.resize(lp.0 as u16 as u32, (lp.0 >> 16) as u16 as u32);
                 self.layout_views();
+                // WM_SIZE juga datang dari maximize/restore: sinkronkan glyph
+                // caption (\u{25a1} <-> \u{2750}) lewat IsZoomed, bukan wParam.
+                let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+                if zoomed != self.shell.is_maximized() {
+                    self.shell.set_maximized(zoomed);
+                    self.invalidate();
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
@@ -179,7 +186,21 @@ impl Window {
                     }
                     Some(ShellHit::Menu) => {
                         self.shell.toggle_menu();
+                        // Geser bounds view agar panel menu tidak tertutup child HWND.
+                        self.layout_views();
                         self.invalidate();
+                    }
+                    Some(ShellHit::Minimize) => {
+                        self.close_menu();
+                        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                    }
+                    Some(ShellHit::Maximize) => {
+                        self.close_menu();
+                        let cmd = if unsafe { IsZoomed(hwnd).as_bool() } { SW_RESTORE } else { SW_MAXIMIZE };
+                        let _ = unsafe { ShowWindow(hwnd, cmd) };
+                    }
+                    Some(ShellHit::Close) => {
+                        let _ = unsafe { DestroyWindow(hwnd) };
                     }
                     Some(ShellHit::MenuReload) => {
                         self.close_menu();
@@ -323,10 +344,9 @@ impl Window {
             return;
         }
         let (w, h) = client_size(self.hwnd);
-        let strip = (self.dpi as i32) * SHELL_TOP / 96;
         let host = ViewHost {
             hwnd: self.hwnd,
-            bounds: RECT { left: 0, top: strip, right: w as i32, bottom: h as i32 },
+            bounds: RECT { left: 0, top: self.view_top(), right: w as i32, bottom: h as i32 },
         };
         log(&format!("new_view: tab {i}"));
         if let Err(e) = self.mesin.new_view(i as ViewId, &host) {
@@ -351,13 +371,17 @@ impl Window {
         self.mesin.focus(id);
     }
 
+    /// Tepi atas view: strip shell + tinggi panel menu bila terbuka.
+    fn view_top(&self) -> i32 {
+        (self.dpi as i32) * SHELL_TOP / 96 + self.shell.menu_drop_height()
+    }
+
     fn layout_views(&mut self) {
         if self.tabs.iter().all(|t| t.view().is_none()) {
             return;
         }
         let (w, h) = client_size(self.hwnd);
-        let strip = (self.dpi as i32) * SHELL_TOP / 96;
-        let r = RECT { left: 0, top: strip, right: w as i32, bottom: h as i32 };
+        let r = RECT { left: 0, top: self.view_top(), right: w as i32, bottom: h as i32 };
         for t in self.tabs.iter() {
             if let Some(id) = t.view() {
                 self.mesin.set_bounds(id, r);
@@ -404,6 +428,8 @@ impl Window {
     fn close_menu(&mut self) {
         if self.shell.is_menu_open() {
             self.shell.set_menu_open(false);
+            // Kembalikan bounds view yang digeser saat menu dibuka.
+            self.layout_views();
             self.invalidate();
         }
     }

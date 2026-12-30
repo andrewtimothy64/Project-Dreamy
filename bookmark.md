@@ -36,6 +36,14 @@ created in the HWND region below the SHELL_TOP strip) → `ViewReady` →
 URL bar edit: click → `start_url_edit` takes keyboard focus from the view
 (`SetFocus`); `WM_CHAR`/`WM_KEYDOWN` edit `url_buffer`; Enter navigates, Esc
 cancels (both return focus to the view); `WM_KILLFOCUS` cancels in place.
+Caption buttons (min/max/close, Madify-style flat cluster at the right edge
+of the strip) are drawn by `Shell` and wired in `WM_LBUTTONDOWN`
+(`ShowWindow` / `DestroyWindow`); `WM_SIZE` syncs the maximize/restore glyph
+via `IsZoomed`. Menu dropdown: `Shell::menu_drop_height` pushes the WebView2
+bounds down by the panel height while open (`Window::view_top`), because
+the WebView2 child HWND paints over the wgpu surface — a panel drawn over
+it without moving the view was invisible and unclickable. `close_menu`
+restores the bounds.
 
 ## Module map
 
@@ -62,6 +70,7 @@ cancels (both return focus to the view); `WM_KILLFOCUS` cancels in place.
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2026-12-31** — **Caption + menu hidup (gaya Madify).** `Shell`: cluster caption 3×46px tinggi-strip di tepi kanan (glyph ─/□/❐/✕ via FontRaster), menu pindah ke kiri cluster, panel menu menempel di bawah tombol ≡. Root cause menu mati: panel di bawah strip tertutup child HWND WebView2 → kini `layout_views`/`ensure_view` memakai `view_top()` = strip + `menu_drop_height()` saat menu terbuka, dikembalikan di `close_menu`. `Window`: Min/Max/Close → `ShowWindow`/`DestroyWindow`, glyph restore disinkronkan di `WM_SIZE` via `IsZoomed`. Belum diuji di Windows (tidak ada toolchain di sesi ini) — NEXT: `cargo run`/`build.ps1 -Test`, uji: klik ≡ → panel terlihat + Muat ulang/Beranda jalan, halaman ikut turun; min/max/close di pojok kanan, ikon berubah □↔❐. Catatan: klik halaman di bawah panel saat menu terbuka masih ke WebView2 (menu tidak auto-tutup) dan hover caption belum ada.
 - **2026-12-30** — **Root cause tombol mati:** `WM_LBUTTONDOWN` memakai `ScreenToClient` padahal lParam-nya sudah koordinat client → semua klik meleset (kecuali jendela di 0,0). Fixed. MENUNGGU uji klik di Windows.
 - **2026-12-30** — 4 fix URL bar/teks shell di-push ke branch `fix/m1-url-bar` (belum di-merge ke `main`). NEXT: di Windows `build.ps1 -Test` + uji visual, baru merge.
 - **2026-12-30** — **URL bar terima alamat tanpa skema** (`bing.com` → `https://`), fungsi `to_url` + unit test. Belum ada fallback pencarian. NEXT: `build.ps1 -Test` + uji visual 4 fix hari ini; lalu select-all saat fokus, `Ctrl+L` saat fokus di halaman (butuh AcceleratorKeyPressed di engine).
