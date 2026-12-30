@@ -1,0 +1,155 @@
+# bookmark.md — Dreamy code map
+
+Read this first. It maps the program flow so you never need to read every file.
+Kept in sync with the code by rule R4 (AGENTS.md): any commit that changes
+flow updates this file too. If they disagree, the code is truth and this file
+must be fixed in the same commit.
+
+## Program flow (one paragraph)
+
+`main.rs` builds the root object `App` (GUI subsystem, no console).
+`App::run` sets per-monitor-v2 DPI, initializes COM, then wgpu: instance,
+enumerate adapters — via the hand-rolled `block_on` (no async runtime;
+ADR 0007). It registers the Win32 window class, creates the first HWND,
+then walks every enumerated adapter — `request_device` + try `Window::create`
+on it — until one adapter can present to this window's monitor (mixed
+GPU/virtual-monitor machines make the "high performance" adapter non-viable;
+ADR 0007 note). The winning `Window` is heap-allocated and its pointer
+stored in GWLP_USERDATA. One process-wide message loop dispatches by HWND;
+From M1 the window is frameless: `WM_NCCALCSIZE` drops the caption (the top
+SHELL_TOP strip is shell territory; when maximized a frame_px inset is kept
+so the window doesn't cover the taskbar) and `WM_NCHITTEST` maps that strip
+to HTCAPTION (OS-native drag + double-click maximize) with the top edge and
+corners to HTTOP*. `WM_DPICHANGED` rescales the window and updates the
+per-window dpi; `WM_GETMINMAXINFO` sets the minimum size.
+`Window::on_message` also handles WM_SIZE (reconfigure), WM_PAINT (render),
+WM_ERASEBKGND, and WM_DESTROY (GWLP_USERDATA cleared, PostQuitMessage ends
+the loop, then the windows are dropped).
+From M1.2: each `Window` also owns a `WebView2Mesin` (engine/webview2.rs) and
+a tab list. `App` starts the engine before `ShowWindow` (tabs must exist:
+ShowWindow fires WM_SIZE); environment + controller creation are async —
+completion arrives as `Ev::EnvReady` / `Ev::ViewReady` in the engine's event
+queue, which `App` drains after every `DispatchMessageW`, routed by
+GWLP_USERDATA (per-window, I5-ready). `EnvReady` → `ensure_view` (controller
+created in the HWND region below the SHELL_TOP strip) → `ViewReady` →
+`attach` (navigate + focus + layout). COM never leaves src/engine/ (I4).
+
+## Module map
+
+| Module | Object(s) | Responsibility | Status |
+|---|---|---|---|
+| `src/main.rs` | — | entry point; GUI subsystem; dead_code allow on engine | M0 ✅ |
+| `src/app/mod.rs` | — | declares `app` + `tab` + `window` | M0 ✅ |
+| `src/app/app.rs` | `App` | root object: wgpu init, window class, HWND, message loop, cleanup; engine start + per-window event drain; `block_on` + `noop_waker` + `exe_dir` helpers | M0 ✅ + M1.2 |
+| `src/app/window.rs` | `Window`, `Hwnd` | one HWND: wgpu surface, on-demand render, frameless non-client (M1.1), tabs + engine + event queue (M1.2), resize, destroy; `Hwnd: HasWindowHandle` | M1.2; shell UI from M1.4 |
+| `src/app/tab.rs` | `Tab` | one web view: url, title, view id, creating flag (sleep tier / audible / excluded arrive M5) | M1.2 ✅ |
+| `src/app/policy.rs` | `SleepPolicy` | global hibernation state machine (ADR 0003) | M5 |
+| `src/app/profiles.rs` | `ProfileRegistry` | CRUD + one-time migration (ADR 0004) | M4 |
+| `src/engine/mesin.rs` | `trait Mesin` | engine contract (revised for async readiness, ADR 0008): `Ev`, `ViewId`, `ViewHost`, `MesinError` | M1.2 ✅ |
+| `src/engine/webview2.rs` | `WebView2Mesin` | v1 engine; COM confined here (I4); event queue drained by the owning Window (ADR 0008) | M1.2 ✅ |
+| `src/ui/` | `Shell`, `Renderer`, `Rect`, `Layout`, `ShellHit`, `FontRaster` | wgpu shell: toolbar + glyph + teks URL (ADR 0009: raster GDI→mask R8→tekstur, cache per string+tinggi); `hit_test` klik; `set_enabled` (Ev::Nav) + `set_editing` | M1.4 (toolbar + teks) |
+| `src/net/` | — | DoH, ad/tracker blocking, HTTPS-first | M3 |
+| `src/store/` | — | settings.json, profiles.json, per-profile data | M1 / M4 |
+| `src/feat/` | — | downloads, passwords, i18n, update, portable, import | M7 |
+
+## Session log (newest first)
+
+> **R12 (AGENTS.md)** — sesi AI mana pun: BACA bagian ini PERTAMA setelah
+> context reset / compaction / ganti AI, lalu baru kode. Setiap selesai satu
+> pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
+> berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
+
+- **2026-12-30** — **Kamus API terverifikasi (wgpu 31.0.1 + windows 0.62.2)** — hasil probe compiler, JANGANprobe ulang: `queue.write_texture(TexelCopyTextureInfo{texture,mip_level,origin,aspect}, data, TexelCopyBufferLayout{offset,bytes_per_row,rows_per_image}, Extent3d)` — struct TexelCopy* diterima BY VALUE (bukan &), terverifikasi build; `TextureDescriptor` butuh field `texture_binding_view_dimension: None`; `PipelineLayoutDescriptor.bind_group_layouts: &[Option<&BGL>]`; `COLORREF` ada di `Win32::Foundation` (bukan Gdi); `DrawTextW(hdc, &mut [u16], *mut RECT, DRAW_TEXT_FORMAT)` (tanpa panjang); `CreateFontW` flag italic/underline/strike = u32 (0), pitchAndFamily = u32 (0); `CreateDIBSection(Some(hdc), *const BITMAPINFO, DIB_USAGE, *mut *mut c_void, Option<HANDLE>, u32) → Result<HBITMAP>`; `InvalidateRect(Some(hwnd), None, bool)`. Status increment 3: probe tutup, MENUNGGU build final.
+- **2026-12-30** — **Increment 3: teks shell (ADR 0009).** Modul baru `src/ui/font.rs` (`FontRaster`): DrawTextW Segoe UI putih-di-hitam via DIB section 32bpp → kanal R = mask alpha → tekstur wgpu R8Unorm + bind group cache `(string, tinggi)`. Pipeline teks kedua di `Renderer` (`vs_text`/`fs_text`, tint per-vertex, encode sRGB sama). `Shell::draw(pass, url_text)` sekarang menggambar glyph ←/→/≡ di tombol + URL tab (atau url_buffer saat edit) di dalam URL bar. `Window::render` kirim teks. GDI = gdi32 bukan COM → I4 utuh; tanpa crate baru (R5). Status: MENUNGGU build — signature GDI windows 0.62 (CreateFontW/SelectObject/CreateDIBSection/DrawTextW/GetDC) ditulis daribest-guess; bila E0061/E0308 di font.rs, tembakannya lokal di `FontRaster::rasterize`. Verifikasi visual: URL terbaca di bar + panah tombol + ≡ menu.
+- **2026-12-30** — **Fix warna pudar (sRGB dobel):** surface D3D12 default srgb; palette ditulis apa adanya lalu GPU encode ulang → toolbar gelap jadi abu-abu. Fix: fs_main encode `pow(c, 2.2)` ke linear. Compile note windows 0.62: `InvalidateRect` ada di `Win32::Graphics::Gdi`, signature `(Option<HWND>, Option<*const RECT>, bool)` — bukan HWND telanjang. Menunggu verifikasi visual + klarifikasi user soal "masih kosong": klik URL bar harusnya biru; kalau yang dimaksud teks URL tak terlihat = gap renderer font (increment berikut).
+- **2026-12-30** — **M1.4 toolbar interaktif (increment 2).** Terverifikasi build + visual: shell TERGAMBAR (fix encoder sukses). Sekarang: `Shell::hit_test` + `WM_LBUTTONDOWN` → Back/Forward (`mesin.back/forward`), URL bar → mode edit (`shell.is_editing()` guard di WM_CHAR/WM_KEYDOWN; Enter=navigasi+focus kembali ke view, Esc= batal? — Esc BELUM diwire, WM_KEYDOWN hanya Enter/Backspace); `Ev::Nav` → `shell.set_enabled` (tombol redup saat mati) + InvalidateRect (render on-demand); `WM_NCHITTEST` mengecualikan region shell → HTCLIENT supaya klik tidak tertelan caption. Status: MENUNGGU build + uji klik (back/forward, klik URL bar → warna biru fokus → Enter). Catatan terbuka: teks URL belum digambar (butuh renderer font — jangan pakai egui/font crate tanpa ADR, R5); tombol Menu belum ada adegan; Esc saat edit belum.
+- **2026-12-30** — **UI shell kosong: ROOT CAUSE = urutan submit encoder.** `Renderer::render()` membuat encoder + `queue.submit()` sendiri, dan dipanggil SEBELUM encoder clear milik window → shell tergambar dulu, lalu `LoadOp::Clear` menimpanya → layar selalu polos. Fix: renderer hanya `draw(&mut RenderPass)`; `Window::render()` satu encoder/satu pass (clear → `shell.draw` → submit → present). Sekalian: format pipeline ikut `config.format` surface (bukan hardcode Bgra8UnormSrgb); `Shell` pegang ukuran (set_size dari create + WM_SIZE, px fisik + dpi), layout toolbar px dengan SHELL_TOP_LOGIS=88, konversi px→clip di `Rect::to_clip_vertices` (pakai `Layout`); `Shell::new` dirapikan (tidak ada move-out renderer). Status: MENUNGGU build `build.ps1 -Test` + verifikasi visual (toolbar gelap + 3 kotak tombol + url bar di strip atas). Suspek berikutnya bila masih kosong: cek log validasi wgpu (format pass/vertex buffer) di output stderr.
+- **2024-05-20** — Integrated `Shell` into `Window` lifecycle. Fixed `wgpu v31` API mismatches (PipelineDescriptor, VertexState). Added `bytemuck` dependency. Verified renderer pipeline with a test toolbar quad.
+- **2026-12-29** — jejak round 2 dianalisis: EXCEPTION 33ms setelah
+  `NavigationStarting keluar` (handler kita aman semua) → crash di dalam
+  runtime WebView2 ATAU jalur wgpu. Nilai 0x7551f1b0 ternyata SETENGAH
+  POINTER EXCEPTION_RECORD (argumen filter = EXCEPTION_POINTERS* 8 byte) —
+  pembacaan kode salah. Round 3: baca `ExceptionCode` benar (via record) +
+  `rec=` + `tid=` (GetCurrentThreadId via extern kernel32); `WM_PAINT
+  masuk/keluar` (window.rs); `msg: hwnd lain (msg 0x...)` (loop app) untuk
+  pesan ke non-Dreamy window. Kaidah baca log round 3: baris TERAKHIR sebelum
+  EXCEPTION = `WM_PAINT masuk` → jalur wgpu; = `hwnd lain` → runtime
+  WebView2; = `ev: X` → proses event kita.
+- **2026-12-29** — **M1 Visual Shell Research**: Build lolos dengan navigasi keyboard. Menghadapi konflik versi `egui-wgpu` vs `wgpu 31`. Strategi: Mencari versi kompatibel atau beralih ke custom minimal renderer (Plan B) untuk menjaga stabilitas core (R5). Status: Riset renderer visual.
+- **2026-12-29** — **ROOT CAUSE CRASH SUNYI FOUND (WER)**: `0xc0000005 in
+  dreamy.exe`, dump di %LOCALAPPDATA%\CrashDumps. Pelaku: loop pesan App
+  menderef `GWLP_USERDATA`HWND apa pun asalkan != 0 — padahal runtime
+  WebView2 membuat jendelanya sendiri di thread UI ini dan memakai
+  GWLP_USERDATA untuk pointer COM internalnya; satu msg 0x401 asing →
+  deref sebagai `*mut Window` → AV. FIX (app.rs): deref hanya jika pointer
+  terdaftar di `self.windows`; selain itu dicatat `msg: hwnd asing userdata`.
+  Verifikasi user: build + jalankan, bing harus TETAP tampil tanpa crash.
+  Setelah terverifikasi: rotate semua entri round 1–3 + patch diagnostik
+  (jejak.log, filter exception, handler log) boleh dicabut sebagian.
+- **2026-12-29** — jejak round 3 HASIL: crash TANPA baris EXCEPTION (filter
+  terbukti hidup di round 2) & tanpa WM_DESTROY → kematian melewati top-level
+  filter: suspect #1 fail-fast ntdll 0xC0000409 (heap corruption / fastfail,
+  cocok dengan teori reentransi `&mut *this`), suspect #2 ExitProcess dari
+  luar. Log berhenti tepat setelah deretan msg 0x401 (WM_USER+1, internal
+  WebView2 child window). NEXT: baca Event Log Application (WER) user —
+  `Get-WinEvent ... -match Dreamy` → exception code resmi; opsional
+  LocalDumps HKCU → %LOCALAPPDATA%\CrashDumps. Tanpa patch kode baru.
+- **2026-12-29** — jejak round 2 HASIL: crash tertangkap filter, TAPI nilai
+  `0x7551f1b0` = bug baca (DWORD pertama argumen = setengah pointer
+  EXCEPTION_RECORD*, bukan kode). Source sudah fix deref (rec = *pointers,
+  code = *rec) + tambah ExceptionAddress (@16) + nama modul via
+  GetModuleHandleExW/GetModuleFileNameW (extern kernel32). Menunggu build +
+  run round 3: satu baris `EXCEPTION: code=0x... at 0x... in X.dll` = vonis.
+- **2026-12-29** — link fix final: `GetExceptionCode` TIDAK di-forward
+  kernel32 (LNK2019) → dipangkas; kode exception dibaca langsung dari argumen
+  filter (`EXCEPTION_POINTERS` → DWORD pertama). Sisa: hanya
+  `SetUnhandledExceptionFilter` yang dideklarasikan via kernel32. Work log
+  lama resmi dilebur; log ini satu-satunya sumber catch-up (R12). Menunggu:
+  build lolos → jalankan → jejak.log round 2.
+- **2026-12-29** — R12 "Context continuity" resmi di AGENTS.md; Work log Jarpis
+> (sesi jendela biru) di-merge ke log ini: bug jendela biru `#0D2645` solved —
+> cause `ViewReady(Ok)` tak pernah match `tab_with_view` (view baru di-set di
+> dalam attach) → fix window.rs: `attach(id as usize, id)` langsung. Open item:
+> `ViewReady(Err)` belum `cancel_view()` → tab macet; bug WM_SIZE tukar
+> w/h; crash sunyi masih terbuka (menunggu jejak.log round 2; build dulu
+> dengan build.ps1 -Test — fix compile round 2b sudah masuk).
+- **2026-12-29** — round 2b (fix compile): `SetUnhandledExceptionFilter`/
+  `GetExceptionCode` tidak ada di feature crate windows 0.62 → dideklarasikan
+  manual `extern "system"` di app.rs (diagnostik sementara; link akhir
+  kernel32 — lihat entri teratas). `log`+`exe_dir` pindah ke
+  crate root (`main.rs`, `pub(crate)`) supaya engine tidak bergantung pada
+  app (layering); app.rs/window.rs/webview2.rs pakai `crate::log`.
+- **2026-12-29** — jejak.log round 1: berhenti di `ev: Loading(0)`, tanpa
+  `PANIC:` dan tanpa `WM_DESTROY` → crash = exception native di pump COM
+  WebView2 saat load (bukan panic Rust, bukan close native). Patch round 2:
+  `SetUnhandledExceptionFilter` di app.rs (catat kode exception; butuh
+  `Win32_System_Threading` — sudah ada) + log masuk/keluar semua handler COM
+  di webview2.rs (SourceChanged dkk. kini baca string/flag SEBELUM push,
+  hindari argumen sementara saat events push). Menunggu jejak.log round 2:
+  baris `handler: X masuk` terakhir tanpa `keluar` = pelaku; `EXCEPTION: 0x...`
+  = jenis crash. Suspek: reentransi `&mut *this` saat handler fire di dalam
+  `go()`/`focus()` (aliasing), atau AV di WebView2 internal.
+- **2026-12-29** — Bing render TAPI jendela tertutup sendiri beberapa detik
+  setelah load. Diagnosis: panic=abort + windows subsystem = crash sunyi
+  (eprintln tak terlihat). Patch diagnostik: `app::log` (breadcrumb file
+  `data\mesin\jejak.log`) + panic hook di `App::run`; log di `WM_DESTROY`,
+  `start_engine`, `new_view`, dan tiap `Ev` (`Ev` kini `#[derive(Debug)]`).
+  Menunggu jejak.log dari user untuk memastikan: `PANIC:` vs `WM_DESTROY`
+  vs `ev: Crash`. Curiga utama: panic di jalur event WebView2 pasca-load.
+  Catatan samping (belum diubah): `WM_SIZE` di window.rs menukar width/height
+  (LOWORD=width, HIWORD=height) — kandidat bug visual saat resize.
+- **2026-12-29** — M1.2: engine WebView2 bind (env async → `EnvReady` →
+  `ensure_view` → `ViewReady` → `attach`); user mengonfirmasi bing.com tampil.
+
+## Data layout
+
+See docs/ARCHITECTURE.md → "Data layout".
+
+## Key invariants
+
+- **I1** profile state is per-window — no global "active profile"
+- **I2** exactly one live engine environment per profile (LRU 1)
+- **I3** sleep: `excluded → active | grace(5m) | audible | webRTC → suspend → discard`
+- **I4** no COM outside `src/engine/`
+- **I5** deferred actions are tagged `(window_id, tab_id)` and dropped if the target is gone
+- **2026-12-30** — Fixed "empty top bar" issue: Adjusted wgpu clip space coordinates in `Shell` to properly position the toolbar at the top. Changed global `CLEAR` color to Deep Dark Grey (#141414) for consistency.
