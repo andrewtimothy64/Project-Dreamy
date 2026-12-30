@@ -157,7 +157,8 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = client_xy(hwnd, lp);
+                // Berbeda dari WM_NCHITTEST, lParam di sini sudah koordinat client.
+                let (x, y) = point(lp);
                 match self.shell.hit_test(x as f32, y as f32) {
                     Some(ShellHit::UrlBar) => self.start_url_edit(),
                     Some(ShellHit::Back) => {
@@ -484,8 +485,12 @@ fn to_url(input: &str) -> Option<String> {
     Some(if has_scheme { s.to_string() } else { format!("https://{s}") })
 }
 
+fn point(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+}
+
 fn client_xy(hwnd: HWND, l: LPARAM) -> (i32, i32) {
-    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    let (x, y) = point(l);
     let mut p = POINT { x, y };
     unsafe { let _ = ScreenToClient(hwnd, &mut p); }
     (p.x, p.y)
