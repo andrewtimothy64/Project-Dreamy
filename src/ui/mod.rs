@@ -7,28 +7,36 @@ use font::FontRaster;
 use layout::Layout;
 
 /// Strip atas milik shell, px logis @96 dpi (selaras SHELL_TOP di window.rs).
-const SHELL_TOP_LOGIS: i32 = 88;
+const SHELL_TOP_LOGIS: i32 = 56;
 
-const BTN: f32 = 40.0;
-const PAD: f32 = 12.0;
+const BTN: f32 = 36.0;
+const PAD: f32 = 10.0;
+const GAP: f32 = 8.0;
 const URL_H: f32 = 36.0;
+const MENU_W: f32 = 220.0;
+const MENU_ROW_H: f32 = 36.0;
 
-const C_TOOLBAR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
-const C_BTN: [f32; 4] = [0.28, 0.28, 0.31, 1.0];
-const C_BTN_OFF: [f32; 4] = [0.17, 0.17, 0.19, 1.0];
-const C_URL: [f32; 4] = [0.2, 0.2, 0.23, 1.0];
-const C_URL_FOCUS: [f32; 4] = [0.16, 0.22, 0.34, 1.0];
+const C_TOOLBAR: [f32; 4] = [0.13, 0.13, 0.15, 1.0];
+const C_BTN: [f32; 4] = [0.23, 0.23, 0.26, 1.0];
+const C_BTN_OFF: [f32; 4] = [0.15, 0.15, 0.17, 1.0];
+const C_URL: [f32; 4] = [0.22, 0.22, 0.26, 1.0];
+const C_URL_FOCUS: [f32; 4] = [0.11, 0.36, 0.72, 1.0];
+const C_MENU: [f32; 4] = [0.17, 0.17, 0.2, 1.0];
 
 const T_GLYPH_ON: [f32; 4] = [0.92, 0.92, 0.94, 1.0];
 const T_GLYPH_OFF: [f32; 4] = [0.5, 0.5, 0.53, 1.0];
 const T_URL: [f32; 4] = [0.88, 0.88, 0.9, 1.0];
+const T_MENU: [f32; 4] = [0.9, 0.9, 0.92, 1.0];
 
 /// Region toolbar yang bisa diklik Window (koordinat px client).
 #[derive(Clone, Copy, PartialEq)]
 pub enum ShellHit {
     Back,
     Forward,
+    Reload,
     Menu,
+    MenuReload,
+    MenuHome,
     UrlBar,
 }
 
@@ -41,14 +49,18 @@ pub struct Shell {
     back_on: bool,
     fwd_on: bool,
     editing: bool,
+    menu_open: bool,
     back: elements::Rect,
     forward: elements::Rect,
+    reload: elements::Rect,
     menu: elements::Rect,
     url: elements::Rect,
+    menu_panel: elements::Rect,
+    menu_reload: elements::Rect,
+    menu_home: elements::Rect,
 }
 
 impl Shell {
-    /// `format` = format surface target, diteruskan dari surface config window.
     pub fn new(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
@@ -71,15 +83,18 @@ impl Shell {
             back_on: false,
             fwd_on: false,
             editing: false,
+            menu_open: false,
             back: blank(C_BTN),
             forward: blank(C_BTN),
+            reload: blank(C_BTN),
             menu: blank(C_BTN),
             url: blank(C_URL),
+            menu_panel: blank(C_MENU),
+            menu_reload: blank(C_MENU),
+            menu_home: blank(C_MENU),
         }
     }
 
-    /// Dipanggil window saat dibuat dan setiap WM_SIZE: ukuran client dalam
-    /// px fisik + dpi monitor. Toolbar dibangun ulang dari sini.
     pub fn set_size(&mut self, width: u32, height: u32, dpi: u32) {
         if width == self.width && height == self.height {
             return;
@@ -90,7 +105,6 @@ impl Shell {
         self.relayout();
     }
 
-    /// State aktif tombol back/forward (driven `Ev::Nav`).
     pub fn set_enabled(&mut self, back: bool, forward: bool) {
         if back == self.back_on && forward == self.fwd_on {
             return;
@@ -100,7 +114,6 @@ impl Shell {
         self.relayout();
     }
 
-    /// URL bar dalam mode edit: klik user menguasainya dari webview.
     pub fn set_editing(&mut self, editing: bool) {
         if editing == self.editing {
             return;
@@ -113,9 +126,31 @@ impl Shell {
         self.editing
     }
 
-    /// Prehit klik (px client → region). di-strip luar URL bar adalah
-    /// wilayah caption (drag jendela), bukan klik shell.
+    pub fn is_menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    pub fn set_menu_open(&mut self, open: bool) {
+        if open == self.menu_open {
+            return;
+        }
+        self.menu_open = open;
+        self.relayout();
+    }
+
+    pub fn toggle_menu(&mut self) {
+        self.set_menu_open(!self.menu_open);
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<ShellHit> {
+        if self.menu_open {
+            if self.contains(&self.menu_reload, x, y) {
+                return Some(ShellHit::MenuReload);
+            }
+            if self.contains(&self.menu_home, x, y) {
+                return Some(ShellHit::MenuHome);
+            }
+        }
         if y < 0.0 || y >= self.strip as f32 {
             return None;
         }
@@ -128,29 +163,38 @@ impl Shell {
         if self.contains(&self.forward, x, y) {
             return Some(ShellHit::Forward);
         }
+        if self.contains(&self.reload, x, y) {
+            return Some(ShellHit::Reload);
+        }
         if self.contains(&self.menu, x, y) {
             return Some(ShellHit::Menu);
         }
         None
     }
 
-    /// Gambar ke render pass yang SUDAH terbuka di encoder window. Shell
-    /// tidak boleh membuat encoder/submit sendiri: encoder kedua yang
-    /// disubmit lebih dulu membuat hasil clear menimpa shell (UI kosong).
-    /// `url_text` = teks yang tampil di URL bar (url tab, atau buffer edit).
     pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, url_text: &str) {
         self.renderer.draw(pass);
         if self.width == 0 || self.height == 0 {
             return;
         }
         let layout = Layout::new(self.width as f32, self.height as f32);
-        // Rect disalin (Copy) dulu: draw_label butuh &mut self (font cache).
-        let (back, forward, menu, back_on, fwd_on) =
-            (self.back, self.forward, self.menu, self.back_on, self.fwd_on);
-        self.draw_label(pass, &layout, "←", back, back_on);
-        self.draw_label(pass, &layout, "→", forward, fwd_on);
-        self.draw_label(pass, &layout, "≡", menu, true);
+        let (back, forward, reload, menu, back_on, fwd_on, menu_open) = (
+            self.back,
+            self.forward,
+            self.reload,
+            self.menu,
+            self.back_on,
+            self.fwd_on,
+            self.menu_open,
+        );
+        self.draw_label(pass, &layout, "\u{2190}", back, back_on);
+        self.draw_label(pass, &layout, "\u{2192}", forward, fwd_on);
+        self.draw_label(pass, &layout, "\u{21bb}", reload, true);
+        self.draw_label(pass, &layout, "\u{2261}", menu, true);
         self.draw_url_text(pass, &layout, url_text);
+        if menu_open {
+            self.draw_menu_text(pass, &layout);
+        }
     }
 
     fn draw_label(
@@ -191,12 +235,34 @@ impl Shell {
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
+    fn draw_menu_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout) {
+        self.draw_text_left(pass, layout, "Muat ulang", self.menu_reload);
+        self.draw_text_left(pass, layout, "Beranda", self.menu_home);
+    }
+
+    fn draw_text_left(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        layout: &Layout,
+        text: &str,
+        r: elements::Rect,
+    ) {
+        let height = (r.h * 0.45).max(8.0) as u32;
+        let Some(tex) = self.font.glyph(text, height) else {
+            return;
+        };
+        let (tw, th) = (tex.width as f32, tex.height as f32);
+        let x = r.x + 14.0;
+        let y = r.y + (r.h - th) / 2.0;
+        let verts = elements::Rect { x, y, w: tw, h: th, color: T_MENU }
+            .to_clip_text_vertices(layout, T_MENU);
+        self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
+    }
+
     fn contains(&self, r: &elements::Rect, x: f32, y: f32) -> bool {
         r.w > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
     }
 
-    /// Geometry dalam px layar (0,0 = kiri-atas client); konversi ke clip
-    /// space terjadi di Rect::to_clip_vertices.
     fn relayout(&mut self) {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 {
@@ -206,23 +272,22 @@ impl Shell {
         let wf = w as f32;
         let s = self.strip as f32;
         let by = (s - BTN) / 2.0;
-
         self.back = elements::Rect { x: PAD, y: by, w: BTN, h: BTN, color: C_BTN };
-        self.forward = elements::Rect {
-            x: PAD * 2.0 + BTN,
-            y: by,
-            w: BTN,
-            h: BTN,
-            color: C_BTN,
-        };
+        self.forward = elements::Rect { x: PAD + BTN + GAP, y: by, w: BTN, h: BTN, color: C_BTN };
+        self.reload = elements::Rect { x: PAD + 2.0 * (BTN + GAP), y: by, w: BTN, h: BTN, color: C_BTN };
         self.menu = elements::Rect { x: wf - PAD - BTN, y: by, w: BTN, h: BTN, color: C_BTN };
+        let url_x = PAD + 3.0 * (BTN + GAP);
         self.url = elements::Rect {
-            x: PAD * 2.0 + BTN * 2.0,
+            x: url_x,
             y: (s - URL_H) / 2.0,
-            w: (wf - (PAD * 3.0 + BTN * 3.0)).max(0.0),
+            w: (self.menu.x - GAP - url_x).max(0.0),
             h: URL_H,
             color: C_URL,
         };
+        let panel_w = MENU_W.min((wf - PAD * 2.0).max(0.0));
+        self.menu_panel = elements::Rect { x: wf - PAD - panel_w, y: s + 6.0, w: panel_w, h: MENU_ROW_H * 2.0 + 12.0, color: C_MENU };
+        self.menu_reload = elements::Rect { x: self.menu_panel.x, y: self.menu_panel.y + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU };
+        self.menu_home = elements::Rect { x: self.menu_panel.x, y: self.menu_reload.y + MENU_ROW_H + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU };
         if !self.back_on {
             self.back.color = C_BTN_OFF;
         }
@@ -232,10 +297,11 @@ impl Shell {
         if self.editing {
             self.url.color = C_URL_FOCUS;
         }
-
         let toolbar = elements::Rect { x: 0.0, y: 0.0, w: wf, h: s, color: C_TOOLBAR };
-        let quads = [&toolbar, &self.back, &self.forward, &self.menu, &self.url];
-
+        let mut quads: Vec<&elements::Rect> = vec![&toolbar, &self.back, &self.forward, &self.reload, &self.menu, &self.url];
+        if self.menu_open {
+            quads.push(&self.menu_panel);
+        }
         let mut verts = Vec::new();
         for q in &quads {
             verts.extend_from_slice(&q.to_clip_vertices(&layout));
