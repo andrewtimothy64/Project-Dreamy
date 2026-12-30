@@ -6,25 +6,31 @@ pub mod font;
 use font::FontRaster;
 use layout::Layout;
 
-/// Strip atas milik shell, px logis @96 dpi (selaras SHELL_TOP di window.rs).
-const SHELL_TOP_LOGIS: i32 = 56;
+/// Strip atas milik shell, px logis @96 dpi (selaras SHELL_TOP di window.rs):
+/// baris tab (38) + toolbar (56), layout dua baris ala Brave/Madify.
+const SHELL_TOP_LOGIS: i32 = 94;
+const TAB_H: f32 = 38.0;
 
 const BTN: f32 = 36.0;
 const PAD: f32 = 10.0;
 const GAP: f32 = 8.0;
 const URL_H: f32 = 36.0;
+const TAB_W: f32 = 240.0;
 const MENU_W: f32 = 220.0;
 const MENU_ROW_H: f32 = 36.0;
-/// Tombol caption (min/max/close) gaya Madify: lebar tetap, tinggi = strip,
-/// menempel di tepi kanan tanpa padding, datar (warna toolbar, glyph saja).
+/// Tombol caption (min/max/close) gaya Madify: lebar tetap, tinggi = baris tab,
+/// menempel di tepi kanan tanpa padding, datar (warna tab bar, glyph saja).
 const CAP_W: f32 = 46.0;
 
-const C_TOOLBAR: [f32; 4] = [0.13, 0.13, 0.15, 1.0];
-const C_BTN: [f32; 4] = [0.23, 0.23, 0.26, 1.0];
-const C_BTN_OFF: [f32; 4] = [0.15, 0.15, 0.17, 1.0];
-const C_URL: [f32; 4] = [0.22, 0.22, 0.26, 1.0];
+// Palet dark ala Brave: tab bar paling gelap, tab aktif menonjol ke toolbar,
+// address bar pill lebih terang dari toolbar, menu di atas drop backdrop.
+const C_TABBAR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
+const C_TAB: [f32; 4] = [0.20, 0.20, 0.23, 1.0];
+const C_TOOLBAR: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
+const C_URL: [f32; 4] = [0.24, 0.24, 0.28, 1.0];
 const C_URL_FOCUS: [f32; 4] = [0.11, 0.36, 0.72, 1.0];
-const C_MENU: [f32; 4] = [0.17, 0.17, 0.2, 1.0];
+const C_MENU: [f32; 4] = [0.18, 0.18, 0.21, 1.0];
+const C_DROP: [f32; 4] = [0.13, 0.13, 0.15, 1.0];
 
 const T_GLYPH_ON: [f32; 4] = [0.92, 0.92, 0.94, 1.0];
 const T_GLYPH_OFF: [f32; 4] = [0.5, 0.5, 0.53, 1.0];
@@ -68,6 +74,8 @@ pub struct Shell {
     minimize: elements::Rect,
     maximize: elements::Rect,
     close: elements::Rect,
+    tab: elements::Rect,
+    drop: elements::Rect,
 }
 
 impl Shell {
@@ -83,7 +91,7 @@ impl Shell {
             renderer.text_sampler(),
             renderer.text_bind_group_layout(),
         );
-        let blank = |color: [f32; 4]| elements::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, color };
+        let blank = |color: [f32; 4]| elements::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, color, radius: 0.0 };
         Self {
             renderer,
             font,
@@ -95,17 +103,19 @@ impl Shell {
             editing: false,
             menu_open: false,
             maximized: false,
-            back: blank(C_BTN),
-            forward: blank(C_BTN),
-            reload: blank(C_BTN),
-            menu: blank(C_BTN),
+            back: blank(C_TOOLBAR),
+            forward: blank(C_TOOLBAR),
+            reload: blank(C_TOOLBAR),
+            menu: blank(C_TOOLBAR),
             url: blank(C_URL),
             menu_panel: blank(C_MENU),
             menu_reload: blank(C_MENU),
             menu_home: blank(C_MENU),
-            minimize: blank(C_TOOLBAR),
-            maximize: blank(C_TOOLBAR),
-            close: blank(C_TOOLBAR),
+            minimize: blank(C_TABBAR),
+            maximize: blank(C_TABBAR),
+            close: blank(C_TABBAR),
+            tab: blank(C_TAB),
+            drop: blank(C_DROP),
         }
     }
 
@@ -217,7 +227,7 @@ impl Shell {
         None
     }
 
-    pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, url_text: &str) {
+    pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, url_text: &str, tab_title: &str) {
         self.renderer.draw(pass);
         if self.width == 0 || self.height == 0 {
             return;
@@ -247,6 +257,7 @@ impl Shell {
             true,
         );
         self.draw_label(pass, &layout, "\u{2715}", close, true);
+        self.draw_tab_text(pass, &layout, tab_title);
         self.draw_url_text(pass, &layout, url_text);
         if menu_open {
             self.draw_menu_text(pass, &layout);
@@ -270,7 +281,28 @@ impl Shell {
         let y = r.y + (r.h - th) / 2.0;
         let tint = if on { T_GLYPH_ON } else { T_GLYPH_OFF };
         let verts =
-            elements::Rect { x, y, w: tw, h: th, color: tint }.to_clip_text_vertices(layout, tint);
+            elements::Rect { x, y, w: tw, h: th, color: tint, radius: 0.0 }.to_clip_text_vertices(layout, tint);
+        self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
+    }
+
+    /// Judul tab aktif di baris tab. Judul yang tidak muat diganti "…"
+    /// (pipeline teks tanpa scissor/clipping, overflow akan menembus tab).
+    fn draw_tab_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, title: &str) {
+        if title.is_empty() || self.tab.w <= 0.0 {
+            return;
+        }
+        let height = (self.tab.h * 0.45).max(8.0) as u32;
+        let avail = (self.tab.w - 24.0).max(8.0);
+        let text = match self.font.glyph(title, height) {
+            Some(tex) if tex.width as f32 <= avail => title,
+            _ => "\u{2026}",
+        };
+        let Some(tex) = self.font.glyph(text, height) else { return };
+        let (tw, th) = (tex.width as f32, tex.height as f32);
+        let x = self.tab.x + 12.0;
+        let y = self.tab.y + (self.tab.h - th) / 2.0;
+        let verts = elements::Rect { x, y, w: tw, h: th, color: T_URL, radius: 0.0 }
+            .to_clip_text_vertices(layout, T_URL);
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
@@ -286,7 +318,7 @@ impl Shell {
         let pad = 10.0;
         let x = (self.url.x + pad).min((self.url.x + self.url.w - tw).max(self.url.x));
         let y = self.url.y + (self.url.h - th) / 2.0;
-        let verts = elements::Rect { x, y, w: tw, h: th, color: T_URL }
+        let verts = elements::Rect { x, y, w: tw, h: th, color: T_URL, radius: 0.0 }
             .to_clip_text_vertices(layout, T_URL);
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
@@ -310,7 +342,7 @@ impl Shell {
         let (tw, th) = (tex.width as f32, tex.height as f32);
         let x = r.x + 14.0;
         let y = r.y + (r.h - th) / 2.0;
-        let verts = elements::Rect { x, y, w: tw, h: th, color: T_MENU }
+        let verts = elements::Rect { x, y, w: tw, h: th, color: T_MENU, radius: 0.0 }
             .to_clip_text_vertices(layout, T_MENU);
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
@@ -327,41 +359,54 @@ impl Shell {
         let layout = Layout::new(w as f32, h as f32);
         let wf = w as f32;
         let s = self.strip as f32;
-        let by = (s - BTN) / 2.0;
-        self.back = elements::Rect { x: PAD, y: by, w: BTN, h: BTN, color: C_BTN };
-        self.forward = elements::Rect { x: PAD + BTN + GAP, y: by, w: BTN, h: BTN, color: C_BTN };
-        self.reload = elements::Rect { x: PAD + 2.0 * (BTN + GAP), y: by, w: BTN, h: BTN, color: C_BTN };
-        // Caption menempel tepi kanan (tinggi penuh strip); menu di kiri
-        // cluster caption, URL bar berhenti di menu.
-        self.close = elements::Rect { x: wf - CAP_W, y: 0.0, w: CAP_W, h: s, color: C_TOOLBAR };
-        self.maximize = elements::Rect { x: wf - 2.0 * CAP_W, y: 0.0, w: CAP_W, h: s, color: C_TOOLBAR };
-        self.minimize = elements::Rect { x: wf - 3.0 * CAP_W, y: 0.0, w: CAP_W, h: s, color: C_TOOLBAR };
-        self.menu = elements::Rect { x: wf - 3.0 * CAP_W - GAP - BTN, y: by, w: BTN, h: BTN, color: C_BTN };
+        // Baris 1: tab aktif + caption. Baris 2: navigasi datar + pill URL.
+        // Caption tinggal di baris tab (ala Brave), bukan toolbar.
+        // TAB_H logis, diskalakan proporsional terhadap strip fisik (DPI).
+        let tab_h = s * TAB_H / SHELL_TOP_LOGIS as f32;
+        let tabbar = elements::Rect { x: 0.0, y: 0.0, w: wf, h: tab_h, color: C_TABBAR, radius: 0.0 };
+        self.tab = elements::Rect {
+            x: 8.0,
+            y: 6.0,
+            w: TAB_W.min((wf - 3.0 * CAP_W - 24.0).max(0.0)),
+            h: tab_h - 6.0,
+            color: C_TAB,
+            radius: 8.0,
+        };
+        self.close = elements::Rect { x: wf - CAP_W, y: 0.0, w: CAP_W, h: tab_h, color: C_TABBAR, radius: 0.0 };
+        self.maximize = elements::Rect { x: wf - 2.0 * CAP_W, y: 0.0, w: CAP_W, h: tab_h, color: C_TABBAR, radius: 0.0 };
+        self.minimize = elements::Rect { x: wf - 3.0 * CAP_W, y: 0.0, w: CAP_W, h: tab_h, color: C_TABBAR, radius: 0.0 };
+        let ty = tab_h;
+        let th = (s - tab_h).max(0.0);
+        let by = ty + (th - BTN) / 2.0;
+        // Tombol navigasi hanya hit-region (glyph saja, tanpa quad kotak).
+        self.back = elements::Rect { x: PAD, y: by, w: BTN, h: BTN, color: C_TOOLBAR, radius: 0.0 };
+        self.forward = elements::Rect { x: PAD + BTN + GAP, y: by, w: BTN, h: BTN, color: C_TOOLBAR, radius: 0.0 };
+        self.reload = elements::Rect { x: PAD + 2.0 * (BTN + GAP), y: by, w: BTN, h: BTN, color: C_TOOLBAR, radius: 0.0 };
+        self.menu = elements::Rect { x: wf - PAD - BTN, y: by, w: BTN, h: BTN, color: C_TOOLBAR, radius: 0.0 };
         let url_x = PAD + 3.0 * (BTN + GAP);
         self.url = elements::Rect {
             x: url_x,
-            y: (s - URL_H) / 2.0,
+            y: ty + (th - URL_H) / 2.0,
             w: (self.menu.x - GAP - url_x).max(0.0),
             h: URL_H,
             color: C_URL,
+            radius: URL_H * 0.5,
         };
         let panel_w = MENU_W.min((wf - PAD * 2.0).max(0.0));
         // Panel menempel di bawah tombol menu (tepi kanan panel = tepi kanan menu).
-        self.menu_panel = elements::Rect { x: (self.menu.x + self.menu.w - panel_w).max(0.0), y: s + 6.0, w: panel_w, h: MENU_ROW_H * 2.0 + 12.0, color: C_MENU };
-        self.menu_reload = elements::Rect { x: self.menu_panel.x, y: self.menu_panel.y + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU };
-        self.menu_home = elements::Rect { x: self.menu_panel.x, y: self.menu_reload.y + MENU_ROW_H + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU };
-        if !self.back_on {
-            self.back.color = C_BTN_OFF;
-        }
-        if !self.fwd_on {
-            self.forward.color = C_BTN_OFF;
-        }
+        self.menu_panel = elements::Rect { x: (self.menu.x + self.menu.w - panel_w).max(0.0), y: s + 6.0, w: panel_w, h: MENU_ROW_H * 2.0 + 12.0, color: C_MENU, radius: 10.0 };
+        self.menu_reload = elements::Rect { x: self.menu_panel.x, y: self.menu_panel.y + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU, radius: 0.0 };
+        self.menu_home = elements::Rect { x: self.menu_panel.x, y: self.menu_reload.y + MENU_ROW_H + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU, radius: 0.0 };
+        // Backdrop mengisi selisih view yang didorong saat menu terbuka,
+        // supaya tidak ada pita CLEAR kosong di samping panel.
+        self.drop = elements::Rect { x: 0.0, y: s, w: wf, h: (self.menu_panel.y + self.menu_panel.h - s).max(0.0), color: C_DROP, radius: 0.0 };
         if self.editing {
             self.url.color = C_URL_FOCUS;
         }
-        let toolbar = elements::Rect { x: 0.0, y: 0.0, w: wf, h: s, color: C_TOOLBAR };
-        let mut quads: Vec<&elements::Rect> = vec![&toolbar, &self.back, &self.forward, &self.reload, &self.menu, &self.url, &self.minimize, &self.maximize, &self.close];
+        let toolbar = elements::Rect { x: 0.0, y: ty, w: wf, h: th, color: C_TOOLBAR, radius: 0.0 };
+        let mut quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
         if self.menu_open {
+            quads.push(&self.drop);
             quads.push(&self.menu_panel);
         }
         let mut verts = Vec::new();

@@ -20,8 +20,8 @@ use crate::ui::{Shell, ShellHit};
 
 const CLEAR: wgpu::Color = wgpu::Color { r: 0.08, g: 0.08, b: 0.08, a: 1.0 };
 
-/// Area shell di puncak jendela (px logis @96 dpi): strip tab + toolbar.
-const SHELL_TOP: i32 = 56;
+/// Area shell di puncak jendela (px logis @96 dpi): baris tab (38) + toolbar (56).
+const SHELL_TOP: i32 = 94;
 
 #[derive(Clone, Copy)]
 struct Hwnd(isize);
@@ -308,6 +308,8 @@ impl Window {
                         unsafe {
                             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
                         }
+                        // Judul tab aktif digambar shell: redraw agar ikut berubah.
+                        self.invalidate();
                     }
                 }
             }
@@ -486,6 +488,7 @@ impl Window {
         } else {
             self.tabs.get(self.active).map(|t| t.url().to_string()).unwrap_or_default()
         };
+        let tab_title = self.tabs.get(self.active).map(|t| t.title().to_string()).unwrap_or_default();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -501,7 +504,7 @@ impl Window {
                 })],
                 ..Default::default()
             });
-            self.shell.draw(&mut pass, &url_text);
+            self.shell.draw(&mut pass, &url_text, &tab_title);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);

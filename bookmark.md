@@ -43,7 +43,12 @@ via `IsZoomed`. Menu dropdown: `Shell::menu_drop_height` pushes the WebView2
 bounds down by the panel height while open (`Window::view_top`), because
 the WebView2 child HWND paints over the wgpu surface — a panel drawn over
 it without moving the view was invisible and unclickable. `close_menu`
-restores the bounds.
+restores the bounds. Shell layout is two rows (SHELL_TOP 94 @96dpi): tab row
+(38, active-tab quad + caption, `draw` gets the active tab title) over a
+toolbar row (56, flat nav glyphs + rounded-pill URL bar). Rounded rects are
+CPU-tessellated in `Rect::to_clip_vertices` (radius field, fan triangulation);
+shader/pipeline unchanged. While the menu is open a `drop` backdrop quad
+fills the pushed-down band beside the panel.
 
 ## Module map
 
@@ -70,6 +75,7 @@ restores the bounds.
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2026-12-31** — **Shell dua baris ala Brave/Madify.** `SHELL_TOP` 56→94: baris tab (tab aktif 240px rounded + judul asli, caption pindah ke sini) di atas toolbar (navigasi datar tanpa kotak, URL pill radius 18, menu di tepi kanan toolbar). `Rect` dapat field `radius` + tessellation CPU (shader tidak diubah); panel menu rounded + `drop` backdrop mengisi pita kosong saat menu terbuka. `Ev::Title` kini invalidate agar judul tab ikut berubah. Masih single-tab visual (multi-tab = M2): belum ada favicon, `+`, shield, hover. MENUNGGU `cargo run` di Windows: cek pill/tab/menu + navigasi tetap jalan.
 - **2026-12-31** — **Caption + menu hidup (gaya Madify).** `Shell`: cluster caption 3×46px tinggi-strip di tepi kanan (glyph ─/□/❐/✕ via FontRaster), menu pindah ke kiri cluster, panel menu menempel di bawah tombol ≡. Root cause menu mati: panel di bawah strip tertutup child HWND WebView2 → kini `layout_views`/`ensure_view` memakai `view_top()` = strip + `menu_drop_height()` saat menu terbuka, dikembalikan di `close_menu`. `Window`: Min/Max/Close → `ShowWindow`/`DestroyWindow`, glyph restore disinkronkan di `WM_SIZE` via `IsZoomed`. Belum diuji di Windows (tidak ada toolchain di sesi ini) — NEXT: `cargo run`/`build.ps1 -Test`, uji: klik ≡ → panel terlihat + Muat ulang/Beranda jalan, halaman ikut turun; min/max/close di pojok kanan, ikon berubah □↔❐. Catatan: klik halaman di bawah panel saat menu terbuka masih ke WebView2 (menu tidak auto-tutup) dan hover caption belum ada.
 - **2026-12-30** — **Root cause tombol mati:** `WM_LBUTTONDOWN` memakai `ScreenToClient` padahal lParam-nya sudah koordinat client → semua klik meleset (kecuali jendela di 0,0). Fixed. MENUNGGU uji klik di Windows.
 - **2026-12-30** — 4 fix URL bar/teks shell di-push ke branch `fix/m1-url-bar` (belum di-merge ke `main`). NEXT: di Windows `build.ps1 -Test` + uji visual, baru merge.
