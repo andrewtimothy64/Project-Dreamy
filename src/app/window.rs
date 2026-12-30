@@ -185,8 +185,7 @@ impl Window {
             }
             WM_KEYDOWN if self.shell.is_editing() => {
                 if _wp.0 == VK_RETURN.0 as usize {
-                    let url = self.url_buffer.trim().to_string();
-                    if !url.is_empty() {
+                    if let Some(url) = to_url(&self.url_buffer) {
                         if let Some(id) = self.active_view() {
                             self.mesin.go(id, &url);
                         }
@@ -473,6 +472,18 @@ impl Window {
     }
 }
 
+/// Input address bar → URL untuk `Navigate`; tanpa skema dianggap https.
+fn to_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let has_scheme = lower.contains("://")
+        || ["about:", "data:"].iter().any(|p| lower.starts_with(p));
+    Some(if has_scheme { s.to_string() } else { format!("https://{s}") })
+}
+
 fn client_xy(hwnd: HWND, l: LPARAM) -> (i32, i32) {
     let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
     let mut p = POINT { x, y };
@@ -502,4 +513,22 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_url;
+
+    #[test]
+    fn adds_https_when_scheme_is_missing() {
+        assert_eq!(to_url(" bing.com ").as_deref(), Some("https://bing.com"));
+        assert_eq!(to_url("localhost:8080").as_deref(), Some("https://localhost:8080"));
+    }
+
+    #[test]
+    fn keeps_existing_scheme_and_rejects_blank() {
+        assert_eq!(to_url("HTTP://a.test").as_deref(), Some("HTTP://a.test"));
+        assert_eq!(to_url("about:blank").as_deref(), Some("about:blank"));
+        assert_eq!(to_url("   "), None);
+    }
 }
