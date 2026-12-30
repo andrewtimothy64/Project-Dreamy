@@ -62,6 +62,7 @@ cancels (both return focus to the view); `WM_KILLFOCUS` cancels in place.
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2026-12-30** — 4 fix URL bar/teks shell di-push ke branch `fix/m1-url-bar` (belum di-merge ke `main`). NEXT: di Windows `build.ps1 -Test` + uji visual, baru merge.
 - **2026-12-30** — **URL bar terima alamat tanpa skema** (`bing.com` → `https://`), fungsi `to_url` + unit test. Belum ada fallback pencarian. NEXT: `build.ps1 -Test` + uji visual 4 fix hari ini; lalu select-all saat fokus, `Ctrl+L` saat fokus di halaman (butuh AcceleratorKeyPressed di engine).
 - **2026-12-30** — **Fix alamat basi di URL bar:** `Ev::Source` tidak memicu redraw dan mengabaikan navigasi same-document (SPA, mis. YouTube). Kini selalu update + invalidate. MENUNGGU uji manual: klik link → alamat ikut berubah.
 - **2026-12-30** — **Fix input URL bar:** ketikan tidak sampai (fokus tetap di webview), Backspace/Esc menyisipkan karakter kontrol, layar tak di-redraw. Sekarang `SetFocus` saat edit, Esc batal, `WM_KILLFOCUS` batal. `cargo check` lolos; MENUNGGU uji manual: klik URL bar → ketik/Backspace/Esc/Enter.
