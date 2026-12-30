@@ -33,6 +33,9 @@ queue, which `App` drains after every `DispatchMessageW`, routed by
 GWLP_USERDATA (per-window, I5-ready). `EnvReady` → `ensure_view` (controller
 created in the HWND region below the SHELL_TOP strip) → `ViewReady` →
 `attach` (navigate + focus + layout). COM never leaves src/engine/ (I4).
+URL bar edit: click → `start_url_edit` takes keyboard focus from the view
+(`SetFocus`); `WM_CHAR`/`WM_KEYDOWN` edit `url_buffer`; Enter navigates, Esc
+cancels (both return focus to the view); `WM_KILLFOCUS` cancels in place.
 
 ## Module map
 
@@ -59,6 +62,7 @@ created in the HWND region below the SHELL_TOP strip) → `ViewReady` →
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2026-12-30** — **Fix input URL bar:** ketikan tidak sampai (fokus tetap di webview), Backspace/Esc menyisipkan karakter kontrol, layar tak di-redraw. Sekarang `SetFocus` saat edit, Esc batal, `WM_KILLFOCUS` batal. `cargo check` lolos; MENUNGGU uji manual: klik URL bar → ketik/Backspace/Esc/Enter.
 - **2026-12-30** — **Fix teks shell saling tindih:** `draw_text` menulis semua quad ke offset 0; `write_buffer` berlaku sebelum encoder jalan → semua sprite tergambar di quad terakhir (URL bar), tombol kosong. Fix: offset per sprite, reset di `Renderer::draw`. Terbukti lewat render offscreen (Linux, lavapipe); MENUNGGU uji visual di Windows.
 - **2026-12-30** — **Kamus API terverifikasi (wgpu 31.0.1 + windows 0.62.2)** — hasil probe compiler, JANGANprobe ulang: `queue.write_texture(TexelCopyTextureInfo{texture,mip_level,origin,aspect}, data, TexelCopyBufferLayout{offset,bytes_per_row,rows_per_image}, Extent3d)` — struct TexelCopy* diterima BY VALUE (bukan &), terverifikasi build; `TextureDescriptor` butuh field `texture_binding_view_dimension: None`; `PipelineLayoutDescriptor.bind_group_layouts: &[Option<&BGL>]`; `COLORREF` ada di `Win32::Foundation` (bukan Gdi); `DrawTextW(hdc, &mut [u16], *mut RECT, DRAW_TEXT_FORMAT)` (tanpa panjang); `CreateFontW` flag italic/underline/strike = u32 (0), pitchAndFamily = u32 (0); `CreateDIBSection(Some(hdc), *const BITMAPINFO, DIB_USAGE, *mut *mut c_void, Option<HANDLE>, u32) → Result<HBITMAP>`; `InvalidateRect(Some(hwnd), None, bool)`. Status increment 3: probe tutup, MENUNGGU build final.
 - **2026-12-30** — **Increment 3: teks shell (ADR 0009).** Modul baru `src/ui/font.rs` (`FontRaster`): DrawTextW Segoe UI putih-di-hitam via DIB section 32bpp → kanal R = mask alpha → tekstur wgpu R8Unorm + bind group cache `(string, tinggi)`. Pipeline teks kedua di `Renderer` (`vs_text`/`fs_text`, tint per-vertex, encode sRGB sama). `Shell::draw(pass, url_text)` sekarang menggambar glyph ←/→/≡ di tombol + URL tab (atau url_buffer saat edit) di dalam URL bar. `Window::render` kirim teks. GDI = gdi32 bukan COM → I4 utuh; tanpa crate baru (R5). Status: MENUNGGU build — signature GDI windows 0.62 (CreateFontW/SelectObject/CreateDIBSection/DrawTextW/GetDC) ditulis daribest-guess; bila E0061/E0308 di font.rs, tembakannya lokal di `FontRaster::rasterize`. Verifikasi visual: URL terbaca di bar + panah tombol + ≡ menu.

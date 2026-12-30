@@ -176,8 +176,10 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_CHAR if self.shell.is_editing() => {
-                if let Some(ch) = char::from_u32(_wp.0 as u32) {
+                // Enter/Backspace/Esc juga mengirim WM_CHAR (karakter kontrol).
+                if let Some(ch) = char::from_u32(_wp.0 as u32).filter(|c| !c.is_control()) {
                     self.url_buffer.push(ch);
+                    self.invalidate();
                 }
                 Some(LRESULT(0))
             }
@@ -190,9 +192,19 @@ impl Window {
                         }
                     }
                     self.stop_url_edit();
+                } else if _wp.0 == VK_ESCAPE.0 as usize {
+                    self.stop_url_edit();
                 } else if _wp.0 == VK_BACK.0 as usize {
                     self.url_buffer.pop();
+                    self.invalidate();
                 }
+                Some(LRESULT(0))
+            }
+            // Fokus pindah (klik halaman, Alt+Tab): batal tanpa merebut fokus balik.
+            WM_KILLFOCUS if self.shell.is_editing() => {
+                self.shell.set_editing(false);
+                self.url_buffer.clear();
+                self.invalidate();
                 Some(LRESULT(0))
             }
             WM_PAINT => {
@@ -387,6 +399,8 @@ impl Window {
         self.url_buffer = url;
         self.shell.set_editing(true);
         self.invalidate();
+        // Webview memegang fokus keyboard; klik di parent tidak memindahkannya.
+        let _ = unsafe { SetFocus(Some(self.hwnd)) };
     }
 
     fn stop_url_edit(&mut self) {
