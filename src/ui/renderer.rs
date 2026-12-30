@@ -27,6 +27,7 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     text_vertex_buffer: wgpu::Buffer,
     text_buffer_size: u64,
+    text_used: u64,
 }
 
 impl Renderer {
@@ -173,6 +174,7 @@ impl Renderer {
             sampler,
             text_vertex_buffer,
             text_buffer_size: 64 * 1024,
+            text_used: 0,
         }
     }
 
@@ -187,6 +189,7 @@ impl Renderer {
     /// Digambar ke render pass milik Window (lihat Shell::draw). Renderer
     /// tidak membuat encoder/submit sendiri agar urutan submit tidak kacau.
     pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        self.text_used = 0;
         if self.num_vertices == 0 {
             return;
         }
@@ -209,19 +212,24 @@ impl Renderer {
         }
         let bytes = bytemuck::cast_slice(verts);
         let need = bytes.len() as u64;
-        if need > self.text_buffer_size {
-            self.text_buffer_size = need.max(64 * 1024);
+        // write_buffer diterapkan sebelum encoder dieksekusi: tiap sprite butuh
+        // offset sendiri, kalau tidak semua draw memakai quad yang terakhir.
+        if self.text_used + need > self.text_buffer_size {
+            self.text_buffer_size = need.max(self.text_buffer_size);
             self.text_vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("UI Text Vertex Buffer"),
                 size: self.text_buffer_size,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.text_used = 0;
         }
-        self.queue.write_buffer(&self.text_vertex_buffer, 0, bytes);
+        let range = self.text_used..self.text_used + need;
+        self.text_used = range.end;
+        self.queue.write_buffer(&self.text_vertex_buffer, range.start, bytes);
         pass.set_pipeline(&self.text_pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(..));
+        pass.set_vertex_buffer(0, self.text_vertex_buffer.slice(range));
         pass.draw(0..verts.len() as u32, 0..1);
         let _ = view;
     }
