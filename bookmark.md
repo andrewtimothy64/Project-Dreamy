@@ -39,14 +39,10 @@ cancels (both return focus to the view); `WM_KILLFOCUS` cancels in place.
 Caption buttons (min/max/close, Madify-style flat cluster at the right edge
 of the strip) are drawn by `Shell` and wired in `WM_LBUTTONDOWN`
 (`ShowWindow` / `DestroyWindow`); `WM_SIZE` syncs the maximize/restore glyph
-via `IsZoomed`. Menu dropdown: `Shell::menu_band` reports the right reserved strip while
-open, and `Window::view_rect` clips the WebView2 bounds to the left of that
-strip (child HWND WebView2 paints over the wgpu surface — a panel drawn over
-it without clipping the view was invisible and unclickable). `close_menu`
-restores the full bounds. The panel is a compact dropdown (`MENU_H` ≈ 2 rows)
-anchored below the menu button at the right edge; the `drop` backdrop fills
-the reserved strip below the panel so the page is not pushed down and there
-is no empty CLEAR band. Shell layout is two rows (SHELL_TOP 94 @96dpi): tab
+via `IsZoomed`. Menu: the menu button posts `WM_APP+1`; `window_proc`
+handles it without holding a `Window` borrow and calls `AppMenu::show`
+(native `TrackPopupMenu`, above WebView2; ADR 0010), then `run_menu`.
+Shell layout is two rows (SHELL_TOP 94 @96dpi): tab
 row (38, active-tab quad + caption, `draw` gets the active tab title) over a
 toolbar row (56, flat nav glyphs + rounded-pill URL bar). Rounded rects are
 CPU-tessellated in `Rect::to_clip_vertices` (radius field, fan triangulation);
@@ -67,6 +63,7 @@ shader/pipeline unchanged.
 | `src/engine/webview2.rs` | `WebView2Mesin` | v1 engine; COM confined here (I4); event queue drained by the owning Window (ADR 0008) | M1.2 ✅ |
 | `src/ui/` | `Shell`, `Renderer`, `Rect`, `Layout`, `ShellHit`, `FontRaster` | wgpu shell: toolbar + glyph + teks URL (ADR 0009: raster GDI→mask R8→tekstur, cache per string+tinggi); `hit_test` klik; `set_enabled` (Ev::Nav) + `set_editing` | M1.4 (toolbar + teks) |
 | `src/net/` | — | DoH, ad/tracker blocking, HTTPS-first | M3 |
+| `src/app/menu.rs` | `AppMenu` | native popup menu, daftar item | M1 |
 | `src/store/` | — | settings.json, profiles.json, per-profile data | M1 / M4 |
 | `src/feat/` | — | downloads, passwords, i18n, update, portable, import | M7 |
 
@@ -77,6 +74,7 @@ shader/pipeline unchanged.
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2027-01-01** — **Menu terpotong:** panel wgpu tertutup WebView2 (`view_rect` tidak pernah memotong). Diganti popup native `AppMenu` (ADR 0010); item baru cukup ditambah di `AppMenu::ITEMS`. Label masih literal (utang R10: belum ada modul i18n). MENUNGGU uji Windows.
 - **2026-12-31** — **Menu dropdown kompak (fix "mendorong bagian bawah").** Panel menu yang semula `h = tinggi jendela` (membentang sampai dasar layar, menutupi pojok kanan-bawah halaman) diubah jadi dropdown kompak: konstanta baru `MENU_H` ≈ 2 baris (offset + 2×MENU_ROW_H + 8), `menu_panel.h` memakai `MENU_H`, radius panel 8.0. `drop` backdrop kini mengisi pita kanan selebar panel DI BAWAH panel (`y=panel_bottom..h`) menggantikan drop nol-tinggi lama — jadi bagian bawah halaman tidak ikut tertutup panel besar dan tidak ada pita CLEAR kosong. Logika `view_rect`/`menu_band` (klip pita kanan saat menu buka) tak berubah. MENUNGGU `build.ps1 -Test` + uji visual: klik ≡ → panel kompak terlihat, pojok kanan-bawah halaman tidak tertutup panel.
 
 - **2026-12-31** — **Shell dua baris ala Brave/Madify.** `SHELL_TOP` 56→94: baris tab (tab aktif 240px rounded + judul asli, caption pindah ke sini) di atas toolbar (navigasi datar tanpa kotak, URL pill radius 18, menu di tepi kanan toolbar). `Rect` dapat field `radius` + tessellation CPU (shader tidak diubah); panel menu rounded + `drop` backdrop mengisi pita kosong saat menu terbuka. `Ev::Title` kini invalidate agar judul tab ikut berubah. Masih single-tab visual (multi-tab = M2): belum ada favicon, `+`, shield, hover. MENUNGGU `cargo run` di Windows: cek pill/tab/menu + navigasi tetap jalan.
