@@ -7,11 +7,12 @@ use raw_window_handle::{
 };
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ClientToScreen, InvalidateRect, PAINTSTRUCT, ScreenToClient};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::menu::{AppMenu, MenuCommand};
 use super::tab::Tab;
 use crate::engine::mesin::{Ev, Mesin, ViewHost, ViewId};
 use crate::log;
@@ -22,6 +23,8 @@ const CLEAR: wgpu::Color = wgpu::Color { r: 0.08, g: 0.08, b: 0.08, a: 1.0 };
 
 /// Area shell di puncak jendela (px logis @96 dpi): baris tab (38) + toolbar (56).
 const SHELL_TOP: i32 = 94;
+
+const WM_SHOW_MENU: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy)]
 struct Hwnd(isize);
@@ -159,56 +162,35 @@ impl Window {
                 // lParam di sini sudah koordinat client (beda WM_NCHITTEST).
                 let (x, y) = point(lp);
                 let hit = self.shell.hit_test(x as f32, y as f32);
-                if self.shell.is_menu_open() && hit.is_none() {
-                    self.close_menu();
-                    return Some(LRESULT(0));
-                }
                 match hit {
                     Some(ShellHit::UrlBar) => {
-                        self.close_menu();
                         self.start_url_edit();
                     }
                     Some(ShellHit::Back) => {
-                        self.close_menu();
                         if let Some(id) = self.active_view() {
                             self.mesin.back(id);
                         }
                     }
                     Some(ShellHit::Forward) => {
-                        self.close_menu();
                         if let Some(id) = self.active_view() {
                             self.mesin.forward(id);
                         }
                     }
                     Some(ShellHit::Reload) => {
-                        self.close_menu();
                         self.reload_active();
                     }
                     Some(ShellHit::Menu) => {
-                        self.shell.toggle_menu();
-                        // Geser bounds view agar panel menu tidak tertutup child HWND.
-                        self.layout_views();
-                        self.invalidate();
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) };
                     }
                     Some(ShellHit::Minimize) => {
-                        self.close_menu();
                         let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
                     }
                     Some(ShellHit::Maximize) => {
-                        self.close_menu();
                         let cmd = if unsafe { IsZoomed(hwnd).as_bool() } { SW_RESTORE } else { SW_MAXIMIZE };
                         let _ = unsafe { ShowWindow(hwnd, cmd) };
                     }
                     Some(ShellHit::Close) => {
                         let _ = unsafe { DestroyWindow(hwnd) };
-                    }
-                    Some(ShellHit::MenuReload) => {
-                        self.close_menu();
-                        self.reload_active();
-                    }
-                    Some(ShellHit::MenuHome) => {
-                        self.close_menu();
-                        self.go_home();
                     }
                     None => {}
                 }
@@ -346,10 +328,8 @@ impl Window {
             return;
         }
         let (w, h) = client_size(self.hwnd);
-        let host = ViewHost {
-            hwnd: self.hwnd,
-            bounds: RECT { left: 0, top: self.view_top(), right: w as i32, bottom: h as i32 },
-        };
+        let r = self.view_rect(w as i32, h as i32);
+        let host = ViewHost { hwnd: self.hwnd, bounds: r };
         log(&format!("new_view: tab {i}"));
         if let Err(e) = self.mesin.new_view(i as ViewId, &host) {
             if let Some(t) = self.tabs.get_mut(i) {
@@ -373,9 +353,10 @@ impl Window {
         self.mesin.focus(id);
     }
 
-    /// Tepi atas view: strip shell + tinggi panel menu bila terbuka.
-    fn view_top(&self) -> i32 {
-        (self.dpi as i32) * SHELL_TOP / 96 + self.shell.menu_drop_height()
+    /// Bounds view (px client): seluruh area di bawah strip shell.
+    fn view_rect(&self, w: i32, h: i32) -> RECT {
+        let strip = (self.dpi as i32) * SHELL_TOP / 96;
+        RECT { left: 0, top: strip, right: w, bottom: h }
     }
 
     fn layout_views(&mut self) {
@@ -383,7 +364,7 @@ impl Window {
             return;
         }
         let (w, h) = client_size(self.hwnd);
-        let r = RECT { left: 0, top: self.view_top(), right: w as i32, bottom: h as i32 };
+        let r = self.view_rect(w as i32, h as i32);
         for t in self.tabs.iter() {
             if let Some(id) = t.view() {
                 self.mesin.set_bounds(id, r);
@@ -427,17 +408,30 @@ impl Window {
         }
     }
 
-    fn close_menu(&mut self) {
-        if self.shell.is_menu_open() {
-            self.shell.set_menu_open(false);
-            // Kembalikan bounds view yang digeser saat menu dibuka.
-            self.layout_views();
-            self.invalidate();
+    /// Jangkar menu dalam koordinat layar; fokus ditarik dari webview supaya
+    /// tombol panah/Esc bekerja di menu.
+    fn open_menu(&mut self) -> POINT {
+        let (x, y) = self.shell.menu_anchor();
+        let mut anchor = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut anchor);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        anchor
+    }
+
+    fn run_menu(&mut self, command: Option<MenuCommand>) {
+        match command {
+            Some(MenuCommand::Reload) => self.reload_active(),
+            Some(MenuCommand::Home) => self.go_home(),
+            None => {}
+        }
+        if let Some(id) = self.active_view() {
+            self.mesin.focus(id);
         }
     }
 
     fn start_url_edit(&mut self) {
-        self.close_menu();
         let url = self.tabs.get(self.active).map(|t| t.url().to_string()).unwrap_or_default();
         self.url_buffer = url;
         self.shell.set_editing(true);
@@ -547,6 +541,10 @@ pub(crate) unsafe extern "system" fn window_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if msg == WM_SHOW_MENU {
+        show_menu(hwnd);
+        return LRESULT(0);
+    }
     let user = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if user != 0 {
         let win = &mut *(user as *mut Window);
@@ -555,6 +553,17 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Menu memompa pesan sendiri, jadi `Window` hanya dipinjam sebelum dan
+/// sesudahnya; pointer dibaca ulang karena jendela bisa sudah hilang (I5).
+unsafe fn show_menu(hwnd: HWND) {
+    let window = || (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Window).as_mut();
+    let Some(anchor) = window().map(Window::open_menu) else { return };
+    let command = AppMenu::show(hwnd, anchor);
+    if let Some(win) = window() {
+        win.run_menu(command);
+    }
 }
 
 #[cfg(test)]

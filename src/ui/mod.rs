@@ -16,26 +16,21 @@ const PAD: f32 = 10.0;
 const GAP: f32 = 8.0;
 const URL_H: f32 = 36.0;
 const TAB_W: f32 = 240.0;
-const MENU_W: f32 = 220.0;
-const MENU_ROW_H: f32 = 36.0;
 /// Tombol caption (min/max/close) gaya Madify: lebar tetap, tinggi = baris tab,
 /// menempel di tepi kanan tanpa padding, datar (warna tab bar, glyph saja).
 const CAP_W: f32 = 46.0;
 
 // Palet dark ala Brave: tab bar paling gelap, tab aktif menonjol ke toolbar,
-// address bar pill lebih terang dari toolbar, menu di atas drop backdrop.
+// address bar pill lebih terang dari toolbar.
 const C_TABBAR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
 const C_TAB: [f32; 4] = [0.20, 0.20, 0.23, 1.0];
 const C_TOOLBAR: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
 const C_URL: [f32; 4] = [0.24, 0.24, 0.28, 1.0];
 const C_URL_FOCUS: [f32; 4] = [0.11, 0.36, 0.72, 1.0];
-const C_MENU: [f32; 4] = [0.18, 0.18, 0.21, 1.0];
-const C_DROP: [f32; 4] = [0.13, 0.13, 0.15, 1.0];
 
 const T_GLYPH_ON: [f32; 4] = [0.92, 0.92, 0.94, 1.0];
 const T_GLYPH_OFF: [f32; 4] = [0.5, 0.5, 0.53, 1.0];
 const T_URL: [f32; 4] = [0.88, 0.88, 0.9, 1.0];
-const T_MENU: [f32; 4] = [0.9, 0.9, 0.92, 1.0];
 
 /// Region toolbar yang bisa diklik Window (koordinat px client).
 #[derive(Clone, Copy, PartialEq)]
@@ -44,8 +39,6 @@ pub enum ShellHit {
     Forward,
     Reload,
     Menu,
-    MenuReload,
-    MenuHome,
     UrlBar,
     Minimize,
     Maximize,
@@ -61,21 +54,16 @@ pub struct Shell {
     back_on: bool,
     fwd_on: bool,
     editing: bool,
-    menu_open: bool,
     maximized: bool,
     back: elements::Rect,
     forward: elements::Rect,
     reload: elements::Rect,
     menu: elements::Rect,
     url: elements::Rect,
-    menu_panel: elements::Rect,
-    menu_reload: elements::Rect,
-    menu_home: elements::Rect,
     minimize: elements::Rect,
     maximize: elements::Rect,
     close: elements::Rect,
     tab: elements::Rect,
-    drop: elements::Rect,
 }
 
 impl Shell {
@@ -101,21 +89,16 @@ impl Shell {
             back_on: false,
             fwd_on: false,
             editing: false,
-            menu_open: false,
             maximized: false,
             back: blank(C_TOOLBAR),
             forward: blank(C_TOOLBAR),
             reload: blank(C_TOOLBAR),
             menu: blank(C_TOOLBAR),
             url: blank(C_URL),
-            menu_panel: blank(C_MENU),
-            menu_reload: blank(C_MENU),
-            menu_home: blank(C_MENU),
             minimize: blank(C_TABBAR),
             maximize: blank(C_TABBAR),
             close: blank(C_TABBAR),
             tab: blank(C_TAB),
-            drop: blank(C_DROP),
         }
     }
 
@@ -150,22 +133,6 @@ impl Shell {
         self.editing
     }
 
-    pub fn is_menu_open(&self) -> bool {
-        self.menu_open
-    }
-
-    pub fn set_menu_open(&mut self, open: bool) {
-        if open == self.menu_open {
-            return;
-        }
-        self.menu_open = open;
-        self.relayout();
-    }
-
-    pub fn toggle_menu(&mut self) {
-        self.set_menu_open(!self.menu_open);
-    }
-
     pub fn is_maximized(&self) -> bool {
         self.maximized
     }
@@ -176,27 +143,12 @@ impl Shell {
         self.maximized = maximized;
     }
 
-    /// Tinggi panel menu di bawah strip (px fisik). Window memakainya untuk
-    /// mendorong bounds WebView2 ke bawah: child HWND WebView2 selalu
-    /// melukis di atas permukaan wgpu, jadi panel yang digambar di atasnya
-    /// tanpa menggeser view tidak akan pernah terlihat / bisa diklik.
-    pub fn menu_drop_height(&self) -> i32 {
-        if self.menu_open {
-            ((self.menu_panel.y + self.menu_panel.h) - self.strip as f32).max(0.0) as i32
-        } else {
-            0
-        }
+    /// Sudut kanan-bawah tombol menu (px client): jangkar popup menu.
+    pub fn menu_anchor(&self) -> (i32, i32) {
+        ((self.menu.x + self.menu.w) as i32, (self.menu.y + self.menu.h) as i32)
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<ShellHit> {
-        if self.menu_open {
-            if self.contains(&self.menu_reload, x, y) {
-                return Some(ShellHit::MenuReload);
-            }
-            if self.contains(&self.menu_home, x, y) {
-                return Some(ShellHit::MenuHome);
-            }
-        }
         if y < 0.0 || y >= self.strip as f32 {
             return None;
         }
@@ -233,14 +185,13 @@ impl Shell {
             return;
         }
         let layout = Layout::new(self.width as f32, self.height as f32);
-        let (back, forward, reload, menu, back_on, fwd_on, menu_open, maximized) = (
+        let (back, forward, reload, menu, back_on, fwd_on, maximized) = (
             self.back,
             self.forward,
             self.reload,
             self.menu,
             self.back_on,
             self.fwd_on,
-            self.menu_open,
             self.maximized,
         );
         let (minimize, maximize, close) = (self.minimize, self.maximize, self.close);
@@ -259,9 +210,6 @@ impl Shell {
         self.draw_label(pass, &layout, "\u{2715}", close, true);
         self.draw_tab_text(pass, &layout, tab_title);
         self.draw_url_text(pass, &layout, url_text);
-        if menu_open {
-            self.draw_menu_text(pass, &layout);
-        }
     }
 
     fn draw_label(
@@ -323,30 +271,6 @@ impl Shell {
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
-    fn draw_menu_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout) {
-        self.draw_text_left(pass, layout, "Muat ulang", self.menu_reload);
-        self.draw_text_left(pass, layout, "Beranda", self.menu_home);
-    }
-
-    fn draw_text_left(
-        &mut self,
-        pass: &mut wgpu::RenderPass<'_>,
-        layout: &Layout,
-        text: &str,
-        r: elements::Rect,
-    ) {
-        let height = (r.h * 0.45).max(8.0) as u32;
-        let Some(tex) = self.font.glyph(text, height) else {
-            return;
-        };
-        let (tw, th) = (tex.width as f32, tex.height as f32);
-        let x = r.x + 14.0;
-        let y = r.y + (r.h - th) / 2.0;
-        let verts = elements::Rect { x, y, w: tw, h: th, color: T_MENU, radius: 0.0 }
-            .to_clip_text_vertices(layout, T_MENU);
-        self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
-    }
-
     fn contains(&self, r: &elements::Rect, x: f32, y: f32) -> bool {
         r.w > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
     }
@@ -392,23 +316,11 @@ impl Shell {
             color: C_URL,
             radius: URL_H * 0.5,
         };
-        let panel_w = MENU_W.min((wf - PAD * 2.0).max(0.0));
-        // Panel menempel di bawah tombol menu (tepi kanan panel = tepi kanan menu).
-        self.menu_panel = elements::Rect { x: (self.menu.x + self.menu.w - panel_w).max(0.0), y: s + 6.0, w: panel_w, h: MENU_ROW_H * 2.0 + 12.0, color: C_MENU, radius: 10.0 };
-        self.menu_reload = elements::Rect { x: self.menu_panel.x, y: self.menu_panel.y + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU, radius: 0.0 };
-        self.menu_home = elements::Rect { x: self.menu_panel.x, y: self.menu_reload.y + MENU_ROW_H + 4.0, w: panel_w, h: MENU_ROW_H, color: C_MENU, radius: 0.0 };
-        // Backdrop mengisi selisih view yang didorong saat menu terbuka,
-        // supaya tidak ada pita CLEAR kosong di samping panel.
-        self.drop = elements::Rect { x: 0.0, y: s, w: wf, h: (self.menu_panel.y + self.menu_panel.h - s).max(0.0), color: C_DROP, radius: 0.0 };
         if self.editing {
             self.url.color = C_URL_FOCUS;
         }
         let toolbar = elements::Rect { x: 0.0, y: ty, w: wf, h: th, color: C_TOOLBAR, radius: 0.0 };
-        let mut quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
-        if self.menu_open {
-            quads.push(&self.drop);
-            quads.push(&self.menu_panel);
-        }
+        let quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
         let mut verts = Vec::new();
         for q in &quads {
             verts.extend_from_slice(&q.to_clip_vertices(&layout));
