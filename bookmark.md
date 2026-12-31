@@ -74,6 +74,7 @@ shader/pipeline unchanged.
 > pekerjaan, append 1–3 baris (apa yang berubah, status, langkah/suspek
 > berikutnya). Entri yang topiknya sudah close di-rotate (dibuang).
 
+- **2027-01-01** — **Tab/address bar miring:** sudut busur di `Rect::to_clip_vertices` tergeser satu kuadran. Fixed + unit test simetri. NEXT: `build.ps1 -Test`, cek menu (klik, Esc, klik di luar) dan bentuk pill.
 - **2027-01-01** — **Menu terpotong:** panel wgpu tertutup WebView2 (`view_rect` tidak pernah memotong). Diganti popup native `AppMenu` (ADR 0010); item baru cukup ditambah di `AppMenu::ITEMS`. Label masih literal (utang R10: belum ada modul i18n). MENUNGGU uji Windows.
 - **2026-12-31** — **Menu dropdown kompak (fix "mendorong bagian bawah").** Panel menu yang semula `h = tinggi jendela` (membentang sampai dasar layar, menutupi pojok kanan-bawah halaman) diubah jadi dropdown kompak: konstanta baru `MENU_H` ≈ 2 baris (offset + 2×MENU_ROW_H + 8), `menu_panel.h` memakai `MENU_H`, radius panel 8.0. `drop` backdrop kini mengisi pita kanan selebar panel DI BAWAH panel (`y=panel_bottom..h`) menggantikan drop nol-tinggi lama — jadi bagian bawah halaman tidak ikut tertutup panel besar dan tidak ada pita CLEAR kosong. Logika `view_rect`/`menu_band` (klip pita kanan saat menu buka) tak berubah. MENUNGGU `build.ps1 -Test` + uji visual: klik ≡ → panel kompak terlihat, pojok kanan-bawah halaman tidak tertutup panel.
 

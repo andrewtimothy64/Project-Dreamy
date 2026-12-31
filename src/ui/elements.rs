@@ -33,11 +33,13 @@ impl Rect {
         const SEG: usize = 4;
         // Pusat lingkaran sudut, berurutan searah jarum jam (px, +y ke bawah),
         // dengan rentang sudut awal→akhir tiap busur.
+        // +y ke bawah: -π/2 menunjuk ke atas, π ke kiri.
+        use std::f32::consts::{FRAC_PI_2, PI};
         let centers = [
-            (self.x + r, self.y + r, -std::f32::consts::FRAC_PI_2, 0.0),
-            (self.x + self.w - r, self.y + r, 0.0, std::f32::consts::FRAC_PI_2),
-            (self.x + self.w - r, self.y + self.h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-            (self.x + r, self.y + self.h - r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+            (self.x + r, self.y + r, -PI, -FRAC_PI_2),
+            (self.x + self.w - r, self.y + r, -FRAC_PI_2, 0.0),
+            (self.x + self.w - r, self.y + self.h - r, 0.0, FRAC_PI_2),
+            (self.x + r, self.y + self.h - r, FRAC_PI_2, PI),
         ];
         let mut pts: Vec<[f32; 2]> = Vec::with_capacity(4 * (SEG + 1));
         for (cx, cy, a0, a1) in centers {
@@ -81,5 +83,23 @@ impl Rect {
         let cx = |px: f32| px / lw * 2.0 - 1.0;
         let cy = |py: f32| 1.0 - py / lh * 2.0;
         (cx(self.x), cx(self.x + self.w), cy(self.y), cy(self.y + self.h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_is_mirror_symmetric() {
+        let rect = Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0, color: [1.0; 4], radius: 10.0 };
+        let verts = rect.to_clip_vertices(&Layout::new(100.0, 40.0));
+        let has = |x: f32, y: f32| {
+            verts.iter().any(|v| (v.position[0] - x).abs() < 1e-4 && (v.position[1] - y).abs() < 1e-4)
+        };
+        for v in &verts {
+            let [x, y] = v.position;
+            assert!(has(-x, y) && has(x, -y), "tidak simetris di ({x}, {y})");
+        }
     }
 }
