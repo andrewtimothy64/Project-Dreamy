@@ -26,6 +26,9 @@ pub trait Mesin {
     /// Re-position the view's child window (e.g. on resize).
     fn set_bounds(&self, id: ViewId, r: RECT);
 
+    /// Show/hide the view's child window (only the active tab is visible, M2).
+    fn set_visible(&self, id: ViewId, visible: bool);
+
     /// Move keyboard focus into the view.
     fn focus(&self, id: ViewId);
 
@@ -72,6 +75,8 @@ pub enum Ev {
     NewWindow(ViewId, String),
     /// The view's browser process died; the view is unusable.
     Crash(ViewId),
+    /// The page asked for an omnibox shortcut (Ctrl+L / Alt+D / F6, ADR 0011).
+    FocusBar(ViewId),
 }
 
 #[derive(Debug)]
