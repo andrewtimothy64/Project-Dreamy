@@ -11,13 +11,20 @@ Current milestone = first `[~]`. Do not build out of sequence without an ADR.
       Acceptance: window opens < 300 ms; idle RAM < 80 MB.
       Status: verified (window live; pipeline window → surface → render →
       present works; multi-GPU adapter walk per ADR 0007).
-- [~] **M1 — Shell + first tab** (weeks 2–4)
+- [x] **M1 — Shell + first tab** (weeks 2–4) — **closed by decision, pending tester verification**
       Frameless window, tab strip, toolbar, address bar; WebView2 embedded;
       navigation, back/forward, resize, per-monitor DPI.
       Acceptance: browse the web. Compositing smoothness is the top project
       risk — this milestone exists to validate it first.
-      Status: WebView2 embedded ✅, Frameless ✅, Keyboard Nav ✅, Visual Shell ⏳.
-- [ ] **M2 — Tabs** (weeks 5–7)
+      Status: WebView2 embedded ✅, Frameless ✅, Keyboard Nav ✅, Resize/Min/Max ✅ (verified laptop), address-bar editing + Ctrl+L/Alt+D/F6 + clipboard ✅ (manual 1–6, owner laptop). Loading indicator + DPI `set_size` fix shipped but **not yet built/tested**. DPI cross-monitor and compositing smoothness remain open — see tester checklist below; a failure there reopens M1.
+      Tester verification (pending — record machine, GPU/driver, Windows build, monitor DPIs, and `build.ps1 -Test` result):
+      1. **Build & smoke (any machine):** `build.ps1 -Test` passes; window opens to NTP with correct clock/greeting/date; shortcuts work.
+      2. **Loading bar:** navigate to a slow/heavy page — blue 3px bar appears at the bottom edge of the strip during load and disappears on completion; it must not stick after a failed navigation, back, or reload.
+      3. **Regression re-run (owner-verified 1–6, ideally on a second machine):** Ctrl+L / Alt+D / F6 from a page; click/drag/double-click in the address bar; Ctrl+←/→, Ctrl+Backspace/Delete; Ctrl+C/X/V; menu (Reload/Home) and caption min/max/close.
+      4. **DPI cross-monitor (needs 2 real monitors at different scale, e.g. 100% vs 150%):** drag the window between them — strip rescales, URL pill and caption glyphs are not clipped/stretched, WebView2 bounds start exactly below the strip (no overlap/gap), maximize/restore glyph syncs, no crash on the move.
+      5. **Compositing / Visual Shell (top risk — observe, do not fix by guessing):** drag-resize, scroll a heavy page, and type in the URL bar — note tearing, flicker, or the WebView2 covering the strip. Record perceived smoothness vs Brave/Madify, idle RAM (M0 target < 80 MB), and whether RAM grows across many distinct URLs (`FontRaster` cache has no eviction yet; `present_mode` is still the surface default). Subjective/performance notes here are M1 follow-ups, not blockers for M2 unless they break browsing.
+      Rule: failure in 1–4 reopens M1 (`[~]`) before M2 work merges; item 5 findings are logged as follow-ups.
+- [~] **M2 — Tabs** (weeks 5–7)
       Multi-tab, middle-click, pinned, close/reopen, favicon, title.
 - [ ] **M3 — Privacy core** (weeks 6–8, parallel)
       Ad/tracker blocking, DoH, HTTPS-first, guest mode.
