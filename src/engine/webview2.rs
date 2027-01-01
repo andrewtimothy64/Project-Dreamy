@@ -153,6 +153,13 @@ impl Mesin for WebView2Mesin {
         let _ = unsafe { ctl.SetBounds(r) };
     }
 
+    fn set_visible(&self, id: ViewId, visible: bool) {
+        let Some(ctl) = self.views.get(&id).map(|v| v.ctl.clone()) else {
+            return;
+        };
+        let _ = unsafe { ctl.SetIsVisible(visible) };
+    }
+
     fn focus(&self, id: ViewId) {
         let Some(ctl) = self.views.get(&id).map(|v| v.ctl.clone()) else {
             return;
