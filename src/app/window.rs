@@ -86,6 +86,10 @@ pub struct Window {
     ctrl_down: bool,
     shift_down: bool,
     alt_down: bool,
+    next_view_id: ViewId,
+    env_ready: bool,
+    /// Tab yang baru ditutup, (url, judul) — untuk Ctrl+Shift+T (M2).
+    closed_tabs: Vec<(String, String)>,
 }
 
 impl Window {
@@ -131,6 +135,9 @@ impl Window {
             ctrl_down: false,
             shift_down: false,
             alt_down: false,
+            next_view_id: 0,
+            env_ready: false,
+            closed_tabs: Vec::new(),
         })
     }
 
@@ -205,6 +212,9 @@ impl Window {
                         }
                         self.url_dragging = true;
                     }
+                    Some(ShellHit::Tab(i)) => self.activate(i),
+                    Some(ShellHit::TabClose(i)) => self.close_tab(i),
+                    Some(ShellHit::NewTab) => self.new_tab(),
                     Some(ShellHit::Back) => {
                         if let Some(id) = self.active_view() {
                             self.mesin.back(id);
@@ -237,6 +247,11 @@ impl Window {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = point(lp);
+                // Double-click tab: pin/unpin (M2).
+                if let Some(ShellHit::Tab(i)) = self.shell.hit_test(x as f32, y as f32) {
+                    self.toggle_pin(i);
+                    return Some(LRESULT(0));
+                }
                 if self.shell.hit_test(x as f32, y as f32) == Some(ShellHit::UrlBar) {
                     if !self.shell.is_editing() {
                         self.start_url_edit();
@@ -262,6 +277,16 @@ impl Window {
                 self.url_dragging = false;
                 Some(LRESULT(0))
             }
+            WM_MBUTTONDOWN => {
+                // Klik tengah tab menutupnya (M2) — kecuali tab pinned.
+                let (x, y) = point(lp);
+                if let Some(ShellHit::Tab(i)) = self.shell.hit_test(x as f32, y as f32) {
+                    if self.tabs.get(i).is_some_and(|t| !t.is_pinned()) {
+                        self.close_tab(i);
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_CHAR if self.shell.is_editing() => {
                 if let Some(ch) = char::from_u32(_wp.0 as u32).filter(|c| !c.is_control()) {
                     self.insert_char(ch);
@@ -276,6 +301,28 @@ impl Window {
                     k if k == VK_SHIFT.0 as usize => self.shift_down = true,
                     k if k == VK_MENU.0 as usize => self.alt_down = true,
                     _ => {}
+                }
+                // Shortcut tab berlaku walau address bar sedang diedit.
+                if self.ctrl_down && self.shift_down && key == VK_T.0 as usize {
+                    self.reopen_closed();
+                    return Some(LRESULT(0));
+                } else if self.ctrl_down && self.shift_down && key == VK_P.0 as usize {
+                    let a = self.active;
+                    self.toggle_pin(a);
+                    return Some(LRESULT(0));
+                } else if self.ctrl_down && key == VK_T.0 as usize {
+                    self.new_tab();
+                    return Some(LRESULT(0));
+                } else if self.ctrl_down && key == VK_W.0 as usize {
+                    let a = self.active;
+                    self.close_tab(a);
+                    return Some(LRESULT(0));
+                } else if self.ctrl_down && key == VK_TAB.0 as usize {
+                    self.cycle_tab(if self.shift_down { -1 } else { 1 });
+                    return Some(LRESULT(0));
+                } else if self.ctrl_down && (0x31..=0x39).contains(&key) {
+                    self.switch_tab(key - 0x31);
+                    return Some(LRESULT(0));
                 }
                 if !self.shell.is_editing() {
                     // Seperti Brave: Ctrl+L / Alt+D / F6 fokus ke address bar.
@@ -395,7 +442,9 @@ impl Window {
             eprintln!("Dreamy: mesin gagal dinyalakan: {e:?}");
             return;
         }
-        self.tabs.push(Tab::new(HOME_URL.to_string()));
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        self.tabs.push(Tab::new(id, HOME_URL.to_string()));
     }
 
     pub fn drain_events(&mut self) {
@@ -408,17 +457,22 @@ impl Window {
         log(&format!("ev: {ev:?}"));
         match ev {
             Ev::EnvReady(Ok(())) => {
+                self.env_ready = true;
                 for i in 0..self.tabs.len() {
                     self.ensure_view(i);
                 }
             }
             Ev::EnvReady(Err(e)) => eprintln!("Dreamy: environment WebView2 gagal: {e}"),
-            Ev::ViewReady(id, Ok(())) => {
-                self.attach(id as usize, id);
-            }
+            Ev::ViewReady(id, Ok(())) => match self.tab_with_id(id) {
+                Some(i) => self.attach(i, id),
+                // Tab ditutup sebelum view-nya jadi: jangan biarkan controller yatim.
+                None => self.mesin.discard(id),
+            },
             Ev::ViewReady(id, Err(e)) => {
-                if let Some(t) = self.tabs.get_mut(id as usize) {
-                    t.cancel_view();
+                if let Some(i) = self.tab_with_id(id) {
+                    if let Some(t) = self.tabs.get_mut(i) {
+                        t.cancel_view();
+                    }
                 }
                 eprintln!("Dreamy: view {id} gagal: {e}");
             }
@@ -433,6 +487,10 @@ impl Window {
                         // Judul tab aktif digambar shell: redraw agar ikut berubah.
                         self.invalidate();
                     }
+                }
+                // Judul tab non-aktif juga digambar strip: redraw apa pun tabnya.
+                if self.tab_with_view(id).is_some() {
+                    self.invalidate();
                 }
             }
             Ev::Source(id, url, _) => {
@@ -481,6 +539,10 @@ impl Window {
         self.tabs.iter().position(|t| t.view() == Some(id))
     }
 
+    fn tab_with_id(&self, id: ViewId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id() == id)
+    }
+
     fn ensure_view(&mut self, i: usize) {
         let want = match self.tabs.get_mut(i) {
             Some(t) => t.request_view(),
@@ -489,11 +551,15 @@ impl Window {
         if !want {
             return;
         }
+        let id = match self.tabs.get(i) {
+            Some(t) => t.id(),
+            None => return,
+        };
         let (w, h) = client_size(self.hwnd);
         let r = self.view_rect(w as i32, h as i32);
         let host = ViewHost { hwnd: self.hwnd, bounds: r };
         log(&format!("new_view: tab {i}"));
-        if let Err(e) = self.mesin.new_view(i as ViewId, &host) {
+        if let Err(e) = self.mesin.new_view(id, &host) {
             if let Some(t) = self.tabs.get_mut(i) {
                 t.cancel_view();
             }
@@ -527,11 +593,129 @@ impl Window {
         }
         let (w, h) = client_size(self.hwnd);
         let r = self.view_rect(w as i32, h as i32);
-        for t in self.tabs.iter() {
+        for (i, t) in self.tabs.iter().enumerate() {
             if let Some(id) = t.view() {
-                self.mesin.set_bounds(id, r);
+                self.mesin.set_visible(id, i == self.active);
+                if i == self.active {
+                    self.mesin.set_bounds(id, r);
+                }
             }
         }
+    }
+
+    fn new_tab(&mut self) {
+        self.new_tab_with(HOME_URL.to_string());
+    }
+
+    fn new_tab_with(&mut self, url: String) -> usize {
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        self.tabs.push(Tab::new(id, url));
+        let idx = self.tabs.len() - 1;
+        self.activate(idx);
+        if self.env_ready {
+            self.ensure_view(idx);
+        }
+        idx
+    }
+
+    fn activate(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        // Klik tab yang sudah aktif: jangan reset state Nav/loading sampai
+        // event berikutnya; cukup batalkan edit address bar bila sedang edit.
+        if i == self.active && !self.shell.is_editing() {
+            return;
+        }
+        self.active = i;
+        self.show_active();
+    }
+
+    /// Tampilkan tab aktif: reset loading/Nav, layout (visibilitas + bounds),
+    /// fokus, redraw. Dipakai `activate` dan `close_tab` — close tidak boleh
+    /// lewat guard `i == self.active`, karena indeksnya bisa sama padahal
+    /// tab-nya sudah berganti (view lama tersembunyi akan tetap tersembunyi).
+    fn show_active(&mut self) {
+        self.shell.set_loading(false);
+        self.shell.set_enabled(false, false);
+        if self.shell.is_editing() {
+            self.stop_url_edit();
+        }
+        self.layout_views();
+        if let Some(id) = self.active_view() {
+            self.mesin.focus(id);
+        }
+        self.invalidate();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() <= 1 {
+            // Tab terakhir diganti NTP baru, bukan jendela kosong.
+            let old = self.tabs.remove(0);
+            if let Some(id) = old.view() {
+                self.mesin.discard(id);
+            }
+            self.new_tab();
+            return;
+        }
+        let tab = self.tabs.remove(i);
+        if let Some(id) = tab.view() {
+            self.mesin.discard(id);
+        }
+        self.closed_tabs.push((tab.url().to_string(), tab.title().to_string()));
+        self.active = active_after_close(self.active, i, self.tabs.len());
+        self.show_active();
+    }
+
+    fn reopen_closed(&mut self) {
+        let Some((url, title)) = self.closed_tabs.pop() else { return };
+        let idx = self.new_tab_with(url);
+        if let Some(t) = self.tabs.get_mut(idx) {
+            t.set_title(title);
+        }
+        self.invalidate();
+    }
+
+    fn cycle_tab(&mut self, dir: isize) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let n = self.tabs.len() as isize;
+        self.activate(((self.active as isize + dir).rem_euclid(n)) as usize);
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.activate(i);
+        }
+    }
+
+    /// Pin/unpin tab lalu urutkan ulang: pinned selalu di kiri, urutan
+    /// relatif antar-kelompok tidak berubah. Tab aktif mengikuti id-nya.
+    fn toggle_pin(&mut self, i: usize) {
+        let Some(tab) = self.tabs.get_mut(i) else { return };
+        tab.set_pinned(!tab.is_pinned());
+        let active_id = self.tabs.get(self.active).map(|t| t.id());
+        let mut pinned_tabs = Vec::new();
+        let mut rest = Vec::new();
+        for t in self.tabs.drain(..) {
+            if t.is_pinned() {
+                pinned_tabs.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        pinned_tabs.append(&mut rest);
+        self.tabs = pinned_tabs;
+        let new_active = active_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id() == id))
+            .unwrap_or(0);
+        self.activate(new_active);
+        self.invalidate();
     }
 
     fn hit_test(&self, hwnd: HWND, lp: LPARAM) -> u32 {
@@ -861,7 +1045,12 @@ impl Window {
         } else {
             None
         };
-        let tab_title = self.tabs.get(self.active).map(|t| t.title().to_string()).unwrap_or_default();
+        let tabs: Vec<(String, bool, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.title().to_string(), i == self.active, t.is_pinned()))
+            .collect();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -877,7 +1066,7 @@ impl Window {
                 })],
                 ..Default::default()
             });
-            self.shell.draw(&mut pass, &url_text, &tab_title, url_edit);
+            self.shell.draw(&mut pass, &url_text, &tabs, url_edit);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
@@ -1030,6 +1219,22 @@ fn word_range_at(text: &str, idx: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Indeks aktif setelah tab `closing` dihapus dari daftar yang tersisa
+/// `len_after` tab. Tab di kiri aktif menggeser aktif ke kiri; menutup
+/// aktif memilih tab di posisinya (atau terakhir bila yang ditutup terakhir).
+fn active_after_close(active: usize, closing: usize, len_after: usize) -> usize {
+    if len_after == 0 {
+        return 0;
+    }
+    if closing < active {
+        active - 1
+    } else if closing == active {
+        closing.min(len_after - 1)
+    } else {
+        active
+    }
+}
+
 fn point(l: LPARAM) -> (i32, i32) {
     (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
@@ -1082,7 +1287,16 @@ unsafe fn show_menu(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{greeting_for_hour, ntp_html, to_url, word_left, word_range_at, word_right, HOME_URL, navigate_url};
+    use super::{active_after_close, greeting_for_hour, ntp_html, to_url, word_left, word_range_at, word_right, HOME_URL, navigate_url};
+
+    #[test]
+    fn active_after_close_keeps_focus_sane() {
+        assert_eq!(active_after_close(2, 0, 2), 1); // menutup di kiri aktif
+        assert_eq!(active_after_close(2, 2, 2), 1); // menutup aktif terakhir
+        assert_eq!(active_after_close(1, 1, 3), 1); // menutup aktif tengah
+        assert_eq!(active_after_close(0, 1, 2), 0); // menutup di kanan aktif
+        assert_eq!(active_after_close(0, 0, 0), 0);
+    }
 
     #[test]
     fn word_nav_skips_separators_then_word() {
