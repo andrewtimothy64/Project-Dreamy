@@ -26,7 +26,8 @@ const C_TABBAR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
 const C_TAB: [f32; 4] = [0.20, 0.20, 0.23, 1.0];
 const C_TOOLBAR: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
 const C_URL: [f32; 4] = [0.24, 0.24, 0.28, 1.0];
-const C_URL_FOCUS: [f32; 4] = [0.11, 0.36, 0.72, 1.0];
+// Biru hanya saat select-all; focus biasa tetap warna pill normal, cukup kursor.
+const C_URL_SELECTED: [f32; 4] = [0.16, 0.45, 0.90, 1.0];
 
 const T_GLYPH_ON: [f32; 4] = [0.92, 0.92, 0.94, 1.0];
 const T_GLYPH_OFF: [f32; 4] = [0.5, 0.5, 0.53, 1.0];
@@ -54,7 +55,9 @@ pub struct Shell {
     back_on: bool,
     fwd_on: bool,
     editing: bool,
+    selected: bool,
     maximized: bool,
+    loading: bool,
     back: elements::Rect,
     forward: elements::Rect,
     reload: elements::Rect,
@@ -89,7 +92,9 @@ impl Shell {
             back_on: false,
             fwd_on: false,
             editing: false,
+            selected: false,
             maximized: false,
+            loading: false,
             back: blank(C_TOOLBAR),
             forward: blank(C_TOOLBAR),
             reload: blank(C_TOOLBAR),
@@ -103,12 +108,15 @@ impl Shell {
     }
 
     pub fn set_size(&mut self, width: u32, height: u32, dpi: u32) {
-        if width == self.width && height == self.height {
+        // DPI bisa berubah tanpa resize fisik (pindah monitor): strip harus
+        // ikut, jadi cek `strip` juga, bukan hanya w/h.
+        let strip = (dpi.max(96) as i32) * SHELL_TOP_LOGIS / 96;
+        if width == self.width && height == self.height && strip == self.strip {
             return;
         }
         self.width = width;
         self.height = height;
-        self.strip = (dpi.max(96) as i32) * SHELL_TOP_LOGIS / 96;
+        self.strip = strip;
         self.relayout();
     }
 
@@ -133,8 +141,27 @@ impl Shell {
         self.editing
     }
 
+    /// Select-all di address bar: pill lebih terang dari focus biasa.
+    pub fn set_selected(&mut self, selected: bool) {
+        if selected == self.selected {
+            return;
+        }
+        self.selected = selected;
+        self.relayout();
+    }
+
     pub fn is_maximized(&self) -> bool {
         self.maximized
+    }
+
+    /// Indikator loading tab aktif: bar biru tipis di tepi bawah strip.
+    /// `Ev` tidak membawa persen, jadi indeterminate (on/off saja).
+    pub fn set_loading(&mut self, loading: bool) {
+        if loading == self.loading {
+            return;
+        }
+        self.loading = loading;
+        self.relayout();
     }
 
     /// Glyph maximize/restore digambar ulang dari flag ini; quad caption
@@ -179,7 +206,40 @@ impl Shell {
         None
     }
 
-    pub fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, url_text: &str, tab_title: &str) {
+    /// Indeks karakter (bukan byte) pada posisi klik `x` (px client) di pill
+    /// URL — invers `draw_url_text`: geometri/advance yang sama persis.
+    pub fn url_char_at(&mut self, x: f32, text: &str) -> usize {
+        let count = text.chars().count();
+        if count == 0 || self.url.w <= 0.0 {
+            return 0;
+        }
+        let height = (self.url.h * 0.45).max(8.0) as u32;
+        let Some(full) = self.font.glyph(text, height) else {
+            return count;
+        };
+        let tw = full.width as f32;
+        let base_x = (self.url.x + 10.0).min((self.url.x + self.url.w - tw).max(self.url.x));
+        if x <= base_x + 1.0 {
+            return 0;
+        }
+        let mut prev = base_x + 1.0;
+        for i in 1..=count {
+            let end = self.advance_x(text, i, height, base_x, tw);
+            if x < (prev + end) * 0.5 {
+                return i - 1;
+            }
+            prev = end;
+        }
+        count
+    }
+
+    pub fn draw(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        url_text: &str,
+        tab_title: &str,
+        url_edit: Option<(bool, usize, usize)>,
+    ) {
         self.renderer.draw(pass);
         if self.width == 0 || self.height == 0 {
             return;
@@ -209,7 +269,7 @@ impl Shell {
         );
         self.draw_label(pass, &layout, "\u{2715}", close, true);
         self.draw_tab_text(pass, &layout, tab_title);
-        self.draw_url_text(pass, &layout, url_text);
+        self.draw_url_text(pass, &layout, url_text, url_edit);
     }
 
     fn draw_label(
@@ -254,8 +314,19 @@ impl Shell {
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
-    fn draw_url_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, text: &str) {
+    fn draw_url_text(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        layout: &Layout,
+        text: &str,
+        url_edit: Option<(bool, usize, usize)>,
+    ) {
+        let pad = 10.0;
         if text.is_empty() {
+            if url_edit.is_some() {
+                // Ujung advance teks yang belum ada: ink akan mulai di x+1 (padding tekstur).
+                self.draw_caret(pass, layout, self.url.x + pad + 1.0);
+            }
             return;
         }
         let height = (self.url.h * 0.45).max(8.0) as u32;
@@ -263,11 +334,111 @@ impl Shell {
             return;
         };
         let (tw, th) = (tex.width as f32, tex.height as f32);
-        let pad = 10.0;
         let x = (self.url.x + pad).min((self.url.x + self.url.w - tw).max(self.url.x));
         let y = self.url.y + (self.url.h - th) / 2.0;
+        // Select-all: teks putih penuh (pill juga lebih terang, lihat relayout).
+        let tint = if url_edit.is_some_and(|(selected, _, _)| selected) {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            T_URL
+        };
+        // Seleksi sebagian: teks terpilih diinvert (hitam di atas blok biru),
+        // teks lain putih; blok biru digambar dulu, lalu tiga potong teks.
+        if let Some((true, sel_end, sel_start)) = url_edit {
+            if sel_start < sel_end {
+                let ax = self.advance_x(text, sel_start, height, x, tw);
+                let bx = self.advance_x(text, sel_end, height, x, tw);
+                let sel_rect = elements::Rect {
+                    x: ax,
+                    y: self.url.y + 4.0,
+                    w: (bx - ax).max(1.0),
+                    h: self.url.h - 8.0,
+                    color: C_URL_SELECTED,
+                    radius: 0.0,
+                };
+                let quad = elements::Rect { ..sel_rect };
+                let verts = quad.to_clip_vertices(layout);
+                let _ = verts;
+                self.draw_selection_block(pass, layout, sel_rect);
+                let before: String = text.chars().take(sel_start).collect();
+                let mid: String = text.chars().skip(sel_start).take(sel_end - sel_start).collect();
+                let after: String = text.chars().skip(sel_end).collect();
+                self.draw_url_piece(pass, layout, &before, x, y, height);
+                let mid_x = self.advance_x(text, sel_start, height, x, tw) - 1.0;
+                if let Some(mtex) = self.font.glyph(&mid, height) {
+                    let mw = mtex.width as f32;
+                    let mv = elements::Rect { x: mid_x, y, w: mw, h: th, color: [0.0, 0.0, 0.0, 1.0], radius: 0.0 }
+                        .to_clip_text_vertices(layout, [0.0, 0.0, 0.0, 1.0]);
+                    self.renderer.draw_text(pass, &mtex.view, &mtex.bind_group, &mv);
+                }
+                let after_x = self.advance_x(text, sel_end, height, x, tw) - 1.0;
+                self.draw_url_piece(pass, layout, &after, after_x, y, height);
+                return;
+            }
+        }
+        let verts = elements::Rect { x, y, w: tw, h: th, color: tint, radius: 0.0 }
+            .to_clip_text_vertices(layout, tint);
+        self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
+        if let Some((selected, cursor, _)) = url_edit {
+            if !selected {
+                // Tekstur glyph punya padding 1px kiri/kanan (lihat font.rs).
+                let caret_x = self.advance_x(text, cursor, height, x, tw);
+                self.draw_caret(pass, layout, caret_x.min(self.url.x + self.url.w - 2.0));
+            }
+        }
+    }
+
+    fn draw_selection_block(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, r: elements::Rect) {
+        // Blok seleksi butuh pipeline quad; renderer hanya punya satu vertex
+        // buffer untuk shell, jadi gambar lewat helper renderer yang ada.
+        self.renderer.draw_rect(pass, &r, layout);
+    }
+
+    fn draw_url_piece(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        layout: &Layout,
+        piece: &str,
+        x: f32,
+        y: f32,
+        height: u32,
+    ) {
+        if piece.is_empty() {
+            return;
+        }
+        let Some(tex) = self.font.glyph(piece, height) else { return };
+        let (tw, th) = (tex.width as f32, tex.height as f32);
         let verts = elements::Rect { x, y, w: tw, h: th, color: T_URL, radius: 0.0 }
             .to_clip_text_vertices(layout, T_URL);
+        self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
+    }
+
+    /// Posisi x ujung advance dari `cursor` karakter pertama himpunan
+    /// (digambar mulai `x`, lebar tekstur penuh `tw`). Dipakai kursor & seleksi.
+    fn advance_x(&mut self, text: &str, cursor: usize, height: u32, x: f32, tw: f32) -> f32 {
+        let prefix: String = text.chars().take(cursor).collect();
+        if prefix.is_empty() {
+            return x + 1.0;
+        }
+        self.font
+            .glyph(&prefix, height)
+            .map(|t| x + 1.0 + (t.width as f32 - 2.0).max(0.0))
+            .unwrap_or(x + tw)
+    }
+
+    /// Gambar `|` dengan ink-nya ditengahkan pada `advance_end`, supaya
+    /// tidak melayang di kanan teks karena side-bearing glyph.
+    fn draw_caret(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, advance_end: f32) {
+        let height = (self.url.h * 0.55).max(8.0) as u32;
+        let Some(tex) = self.font.glyph("|", height) else {
+            return;
+        };
+        let (tw, th) = (tex.width as f32, tex.height as f32);
+        let x = advance_end - tw * 0.5;
+        let y = self.url.y + (self.url.h - th) / 2.0;
+        let tint = [1.0, 1.0, 1.0, 1.0];
+        let verts = elements::Rect { x, y, w: tw, h: th, color: tint, radius: 0.0 }
+            .to_clip_text_vertices(layout, tint);
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
@@ -316,11 +487,22 @@ impl Shell {
             color: C_URL,
             radius: URL_H * 0.5,
         };
-        if self.editing {
-            self.url.color = C_URL_FOCUS;
+        if self.selected {
+            self.url.color = C_URL_SELECTED;
         }
         let toolbar = elements::Rect { x: 0.0, y: ty, w: wf, h: th, color: C_TOOLBAR, radius: 0.0 };
-        let quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
+        let loading_bar = elements::Rect {
+            x: 0.0,
+            y: s - 3.0,
+            w: wf,
+            h: 3.0,
+            color: C_URL_SELECTED,
+            radius: 0.0,
+        };
+        let mut quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
+        if self.loading {
+            quads.push(&loading_bar);
+        }
         let mut verts = Vec::new();
         for q in &quads {
             verts.extend_from_slice(&q.to_clip_vertices(&layout));
