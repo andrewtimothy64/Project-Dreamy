@@ -24,6 +24,7 @@ const CAP_W: f32 = 46.0;
 // address bar pill lebih terang dari toolbar.
 const C_TABBAR: [f32; 4] = [0.11, 0.11, 0.13, 1.0];
 const C_TAB: [f32; 4] = [0.20, 0.20, 0.23, 1.0];
+const C_TAB_INACTIVE: [f32; 4] = [0.13, 0.13, 0.15, 1.0];
 const C_TOOLBAR: [f32; 4] = [0.16, 0.16, 0.19, 1.0];
 const C_URL: [f32; 4] = [0.24, 0.24, 0.28, 1.0];
 // Biru hanya saat select-all; focus biasa tetap warna pill normal, cukup kursor.
@@ -41,6 +42,9 @@ pub enum ShellHit {
     Reload,
     Menu,
     UrlBar,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
     Minimize,
     Maximize,
     Close,
@@ -66,7 +70,12 @@ pub struct Shell {
     minimize: elements::Rect,
     maximize: elements::Rect,
     close: elements::Rect,
-    tab: elements::Rect,
+    tab_count: usize,
+    active_tab: usize,
+    pinned_flags: Vec<bool>,
+    tabs: Vec<elements::Rect>,
+    tab_close: Option<(usize, elements::Rect)>,
+    new_tab: elements::Rect,
 }
 
 impl Shell {
@@ -103,7 +112,12 @@ impl Shell {
             minimize: blank(C_TABBAR),
             maximize: blank(C_TABBAR),
             close: blank(C_TABBAR),
-            tab: blank(C_TAB),
+            tab_count: 0,
+            active_tab: 0,
+            pinned_flags: Vec::new(),
+            tabs: Vec::new(),
+            tab_close: None,
+            new_tab: blank(C_TABBAR),
         }
     }
 
@@ -179,6 +193,19 @@ impl Shell {
         if y < 0.0 || y >= self.strip as f32 {
             return None;
         }
+        if let Some((i, r)) = self.tab_close {
+            if self.contains(&r, x, y) {
+                return Some(ShellHit::TabClose(i));
+            }
+        }
+        for (i, r) in self.tabs.iter().enumerate() {
+            if self.contains(r, x, y) {
+                return Some(ShellHit::Tab(i));
+            }
+        }
+        if self.contains(&self.new_tab, x, y) {
+            return Some(ShellHit::NewTab);
+        }
         if self.contains(&self.minimize, x, y) {
             return Some(ShellHit::Minimize);
         }
@@ -233,13 +260,23 @@ impl Shell {
         count
     }
 
+    /// `tabs` = (judul, aktif, pinned) per tab, urutan strip. Jumlah/aktif/
+    /// pinned yang berubah memicu relayout sebelum quad dasar digambar.
     pub fn draw(
         &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         url_text: &str,
-        tab_title: &str,
+        tabs: &[(String, bool, bool)],
         url_edit: Option<(bool, usize, usize)>,
     ) {
+        let active = tabs.iter().position(|(_, a, _)| *a).unwrap_or(0);
+        let pinned: Vec<bool> = tabs.iter().map(|(_, _, p)| *p).collect();
+        if self.tab_count != tabs.len() || self.active_tab != active || self.pinned_flags != pinned {
+            self.tab_count = tabs.len();
+            self.active_tab = active;
+            self.pinned_flags = pinned;
+            self.relayout();
+        }
         self.renderer.draw(pass);
         if self.width == 0 || self.height == 0 {
             return;
@@ -268,7 +305,21 @@ impl Shell {
             true,
         );
         self.draw_label(pass, &layout, "\u{2715}", close, true);
-        self.draw_tab_text(pass, &layout, tab_title);
+        if let Some((_, r)) = self.tab_close {
+            self.draw_label(pass, &layout, "\u{2715}", r, true);
+        }
+        self.draw_label(pass, &layout, "+", self.new_tab, true);
+        // Indeks-based: `Rect` adalah Copy, jadi ambil salinannya dulu agar
+        // `self.tabs` tidak meminjam `self` saat draw_tab_text butuh `&mut self`.
+        for i in 0..self.tabs.len() {
+            let r = self.tabs[i];
+            // Tab pinned sempit: cukup quad-nya, judul/favicon menyusul.
+            if let Some((title, active, pinned)) = tabs.get(i) {
+                if !pinned {
+                    self.draw_tab_text(pass, &layout, title, r, *active);
+                }
+            }
+        }
         self.draw_url_text(pass, &layout, url_text, url_edit);
     }
 
@@ -293,22 +344,23 @@ impl Shell {
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
     }
 
-    /// Judul tab aktif di baris tab. Judul yang tidak muat diganti "…"
+    /// Judul satu tab di baris tab. Judul yang tidak muat diganti "…"
     /// (pipeline teks tanpa scissor/clipping, overflow akan menembus tab).
-    fn draw_tab_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, title: &str) {
-        if title.is_empty() || self.tab.w <= 0.0 {
+    fn draw_tab_text(&mut self, pass: &mut wgpu::RenderPass<'_>, layout: &Layout, title: &str, r: elements::Rect, active: bool) {
+        if title.is_empty() || r.w <= 0.0 {
             return;
         }
-        let height = (self.tab.h * 0.45).max(8.0) as u32;
-        let avail = (self.tab.w - 24.0).max(8.0);
+        let height = (r.h * 0.45).max(8.0) as u32;
+        // Ruang kanan tab aktif dicadangkan untuk tombol ×.
+        let avail = (r.w - if active { 30.0 } else { 12.0 }).max(8.0);
         let text = match self.font.glyph(title, height) {
             Some(tex) if tex.width as f32 <= avail => title,
             _ => "\u{2026}",
         };
         let Some(tex) = self.font.glyph(text, height) else { return };
         let (tw, th) = (tex.width as f32, tex.height as f32);
-        let x = self.tab.x + 12.0;
-        let y = self.tab.y + (self.tab.h - th) / 2.0;
+        let x = r.x + 12.0;
+        let y = r.y + (r.h - th) / 2.0;
         let verts = elements::Rect { x, y, w: tw, h: th, color: T_URL, radius: 0.0 }
             .to_clip_text_vertices(layout, T_URL);
         self.renderer.draw_text(pass, &tex.view, &tex.bind_group, &verts);
@@ -459,13 +511,57 @@ impl Shell {
         // TAB_H logis, diskalakan proporsional terhadap strip fisik (DPI).
         let tab_h = s * TAB_H / SHELL_TOP_LOGIS as f32;
         let tabbar = elements::Rect { x: 0.0, y: 0.0, w: wf, h: tab_h, color: C_TABBAR, radius: 0.0 };
-        self.tab = elements::Rect {
-            x: 8.0,
+        // Strip tab: pinned tetap 40px di kiri; tab biasa menyusut rata bila
+        // caption + tombol + tidak cukup untuk TAB_W penuh. Tombol × hanya
+        // di tab aktif yang tidak pinned.
+        let n = self.tab_count.max(1);
+        let pinned_count = self.pinned_flags.iter().filter(|p| **p).count();
+        let unpinned = (self.tab_count - pinned_count).max(1);
+        let avail = (wf - 3.0 * CAP_W - 8.0 - 32.0).max(0.0);
+        let gaps = ((n - 1) as f32) * 4.0;
+        let tw = TAB_W.min(
+            (avail - gaps - pinned_count as f32 * 40.0).max(0.0) / unpinned as f32,
+        );
+        let mut x = 8.0;
+        self.tabs = (0..self.tab_count)
+            .map(|i| {
+                let w = if self.pinned_flags.get(i).copied().unwrap_or(false) { 40.0 } else { tw };
+                let r = elements::Rect {
+                    x,
+                    y: 6.0,
+                    w,
+                    h: tab_h - 6.0,
+                    color: if i == self.active_tab { C_TAB } else { C_TAB_INACTIVE },
+                    radius: 8.0,
+                };
+                x += w + 4.0;
+                r
+            })
+            .collect();
+        self.tab_close = if self.pinned_flags.get(self.active_tab).copied().unwrap_or(false) {
+            None
+        } else {
+            self.tabs.get(self.active_tab).copied().map(|r| {
+                (
+                    self.active_tab,
+                    elements::Rect {
+                        x: r.x + r.w - 20.0,
+                        y: r.y + (r.h - 16.0) / 2.0,
+                        w: 16.0,
+                        h: 16.0,
+                        color: C_TAB,
+                        radius: 0.0,
+                    },
+                )
+            })
+        };
+        self.new_tab = elements::Rect {
+            x: x - 4.0,
             y: 6.0,
-            w: TAB_W.min((wf - 3.0 * CAP_W - 24.0).max(0.0)),
+            w: 32.0,
             h: tab_h - 6.0,
-            color: C_TAB,
-            radius: 8.0,
+            color: C_TABBAR,
+            radius: 0.0,
         };
         self.close = elements::Rect { x: wf - CAP_W, y: 0.0, w: CAP_W, h: tab_h, color: C_TABBAR, radius: 0.0 };
         self.maximize = elements::Rect { x: wf - 2.0 * CAP_W, y: 0.0, w: CAP_W, h: tab_h, color: C_TABBAR, radius: 0.0 };
@@ -499,7 +595,10 @@ impl Shell {
             color: C_URL_SELECTED,
             radius: 0.0,
         };
-        let mut quads: Vec<&elements::Rect> = vec![&tabbar, &self.tab, &toolbar, &self.url];
+        let mut quads: Vec<&elements::Rect> = vec![&tabbar];
+        quads.extend(self.tabs.iter());
+        quads.push(&toolbar);
+        quads.push(&self.url);
         if self.loading {
             quads.push(&loading_bar);
         }
