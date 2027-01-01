@@ -12,6 +12,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, BOOL};
 use windows::Win32::Foundation::{E_POINTER, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU};
 
 type Res<T> = windows::core::Result<T>;
 
@@ -283,6 +284,36 @@ impl View {
                 })),
                 t,
             )?;
+            // Ctrl+L / Alt+D / F6: halaman tidak pernah sampai ke parent HWND,
+            // jadi shortcut omnibox Brave harus dicegat di sini (ADR 0011).
+            // webview2-com 0.39: event ini milik ICoreWebView2Controller (bukan
+            // _2/_3), dan args tidak punya KeyEventState — modifier dibaca via
+            // GetKeyState, jenis tekan via KeyEventKind.
+            let _ = v.ctl.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()); };
+                    let mut vk = 0u32;
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+                    let _ = args.VirtualKey(&mut vk);
+                    let _ = args.KeyEventKind(&mut kind);
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                    // VK_L = 0x4C, VK_D = 0x44, VK_F6 = 0x75.
+                    let focus = (ctrl && vk == 0x4C) || (alt && vk == 0x44) || vk == 0x75;
+                    if focus {
+                        let _ = args.SetHandled(true);
+                        let e = &mut *this;
+                        e.events.push(Ev::FocusBar(id));
+                    }
+                    Ok(())
+                })),
+                t,
+            );
         }
         v.paper();
         Ok(v)
