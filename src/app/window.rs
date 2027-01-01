@@ -6,8 +6,14 @@ use raw_window_handle::{
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ClientToScreen, InvalidateRect, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -19,12 +25,23 @@ use crate::log;
 use crate::engine::webview2::WebView2Mesin;
 use crate::ui::{Shell, ShellHit};
 
+// crate `windows` 0.62 tidak mengekspos GlobalFree (hanya windows-sys),
+// jadi deklarasikan sendiri seperti GetCurrentThreadId di app.rs.
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalFree(hmem: HGLOBAL) -> HGLOBAL;
+}
+
 const CLEAR: wgpu::Color = wgpu::Color { r: 0.08, g: 0.08, b: 0.08, a: 1.0 };
 
 /// Area shell di puncak jendela (px logis @96 dpi): baris tab (38) + toolbar (56).
 const SHELL_TOP: i32 = 94;
 
 const WM_SHOW_MENU: u32 = WM_APP + 1;
+
+/// Halaman awal lokal (New Tab). Ditampilkan di address bar sebagai
+/// `about:newtab`; navigasi sebenarnya memakai data URL (lihat `navigate_url`).
+const HOME_URL: &str = "about:newtab";
 
 #[derive(Clone, Copy)]
 struct Hwnd(isize);
@@ -61,6 +78,14 @@ pub struct Window {
     mesin: WebView2Mesin,
     shell: Shell,
     url_buffer: String,
+    /// Kursor edit address bar, dalam jumlah karakter (bukan byte).
+    url_cursor: usize,
+    /// Jangkar seleksi: rentang terpilih = antara `url_anchor` dan `url_cursor`.
+    url_anchor: usize,
+    url_dragging: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
 }
 
 impl Window {
@@ -100,6 +125,12 @@ impl Window {
             mesin: WebView2Mesin::new(),
             shell,
             url_buffer: String::new(),
+            url_cursor: 0,
+            url_anchor: 0,
+            url_dragging: false,
+            ctrl_down: false,
+            shift_down: false,
+            alt_down: false,
         })
     }
 
@@ -164,7 +195,15 @@ impl Window {
                 let hit = self.shell.hit_test(x as f32, y as f32);
                 match hit {
                     Some(ShellHit::UrlBar) => {
-                        self.start_url_edit();
+                        if self.shell.is_editing() {
+                            let idx = self.shell.url_char_at(x as f32, &self.url_buffer);
+                            self.url_cursor = idx;
+                            self.url_anchor = idx;
+                            self.invalidate();
+                        } else {
+                            self.start_url_edit();
+                        }
+                        self.url_dragging = true;
                     }
                     Some(ShellHit::Back) => {
                         if let Some(id) = self.active_view() {
@@ -196,32 +235,133 @@ impl Window {
                 }
                 Some(LRESULT(0))
             }
-            WM_CHAR if self.shell.is_editing() => {
-                if let Some(ch) = char::from_u32(_wp.0 as u32).filter(|c| !c.is_control()) {
-                    self.url_buffer.push(ch);
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = point(lp);
+                if self.shell.hit_test(x as f32, y as f32) == Some(ShellHit::UrlBar) {
+                    if !self.shell.is_editing() {
+                        self.start_url_edit();
+                    }
+                    let idx = self.shell.url_char_at(x as f32, &self.url_buffer);
+                    let (start, end) = word_range_at(&self.url_buffer, idx);
+                    self.url_anchor = start;
+                    self.url_cursor = end;
+                    self.url_dragging = true;
                     self.invalidate();
                 }
                 Some(LRESULT(0))
             }
-            WM_KEYDOWN if self.shell.is_editing() => {
-                if _wp.0 == VK_RETURN.0 as usize {
-                    if let Some(url) = to_url(&self.url_buffer) {
-                        if let Some(id) = self.active_view() {
-                            self.mesin.go(id, &url);
-                        }
-                    }
-                    self.stop_url_edit();
-                } else if _wp.0 == VK_ESCAPE.0 as usize {
-                    self.stop_url_edit();
-                } else if _wp.0 == VK_BACK.0 as usize {
-                    self.url_buffer.pop();
+            WM_MOUSEMOVE if self.shell.is_editing() && self.url_dragging => {
+                let (x, y) = point(lp);
+                if self.shell.hit_test(x as f32, y as f32) == Some(ShellHit::UrlBar) {
+                    self.url_cursor = self.shell.url_char_at(x as f32, &self.url_buffer);
                     self.invalidate();
                 }
                 Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if self.shell.is_editing() => {
+                self.url_dragging = false;
+                Some(LRESULT(0))
+            }
+            WM_CHAR if self.shell.is_editing() => {
+                if let Some(ch) = char::from_u32(_wp.0 as u32).filter(|c| !c.is_control()) {
+                    self.insert_char(ch);
+                    self.invalidate();
+                }
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                let key = _wp.0;
+                match key {
+                    k if k == VK_CONTROL.0 as usize => self.ctrl_down = true,
+                    k if k == VK_SHIFT.0 as usize => self.shift_down = true,
+                    k if k == VK_MENU.0 as usize => self.alt_down = true,
+                    _ => {}
+                }
+                if !self.shell.is_editing() {
+                    // Seperti Brave: Ctrl+L / Alt+D / F6 fokus ke address bar.
+                    let focus_bar = (self.ctrl_down && key == VK_L.0 as usize)
+                        || (self.alt_down && key == VK_D.0 as usize)
+                        || key == VK_F6.0 as usize;
+                    if focus_bar {
+                        self.start_url_edit();
+                        return Some(LRESULT(0));
+                    }
+                    return None;
+                }
+                if self.ctrl_down && key == VK_A.0 as usize {
+                    self.url_anchor = 0;
+                    self.url_cursor = self.url_buffer.chars().count();
+                } else if self.ctrl_down && key == VK_C.0 as usize {
+                    let _ = self.copy_text(&self.selected_text());
+                } else if self.ctrl_down && key == VK_X.0 as usize {
+                    if self.has_selection() && self.copy_text(&self.selected_text()) {
+                        self.delete_range();
+                    }
+                } else if self.ctrl_down && key == VK_V.0 as usize {
+                    if let Some(text) = self.paste_text() {
+                        self.insert_str(&text);
+                    }
+                } else if self.ctrl_down && key == VK_LEFT.0 as usize {
+                    self.move_word(-1, self.shift_down);
+                } else if self.ctrl_down && key == VK_RIGHT.0 as usize {
+                    self.move_word(1, self.shift_down);
+                } else if self.ctrl_down && key == VK_BACK.0 as usize {
+                    self.delete_word_before();
+                } else if self.ctrl_down && key == VK_DELETE.0 as usize {
+                    self.delete_word_after();
+                } else if key == VK_RETURN.0 as usize {
+                    if let Some(url) = to_url(&self.url_buffer) {
+                        if let Some(id) = self.active_view() {
+                            self.mesin.go(id, &navigate_url(&url));
+                        }
+                    }
+                    self.stop_url_edit();
+                } else if key == VK_ESCAPE.0 as usize {
+                    self.stop_url_edit();
+                } else if key == VK_BACK.0 as usize {
+                    self.delete_before();
+                } else if key == VK_DELETE.0 as usize {
+                    self.delete_after();
+                } else if key == VK_LEFT.0 as usize {
+                    self.move_cursor(-1, self.shift_down);
+                } else if key == VK_RIGHT.0 as usize {
+                    self.move_cursor(1, self.shift_down);
+                } else if key == VK_HOME.0 as usize {
+                    if self.shift_down {
+                        self.url_cursor = 0;
+                    } else {
+                        self.url_cursor = 0;
+                        self.url_anchor = 0;
+                    }
+                } else if key == VK_END.0 as usize {
+                    if self.shift_down {
+                        self.url_cursor = self.url_buffer.chars().count();
+                    } else {
+                        self.url_cursor = self.url_buffer.chars().count();
+                        self.url_anchor = self.url_cursor;
+                    }
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_KEYUP => {
+                match _wp.0 {
+                    k if k == VK_CONTROL.0 as usize => self.ctrl_down = false,
+                    k if k == VK_SHIFT.0 as usize => self.shift_down = false,
+                    k if k == VK_MENU.0 as usize => self.alt_down = false,
+                    _ => {}
+                }
+                None
             }
             WM_KILLFOCUS if self.shell.is_editing() => {
                 self.shell.set_editing(false);
                 self.url_buffer.clear();
+                self.url_cursor = 0;
+                self.url_anchor = 0;
+                self.url_dragging = false;
+                self.ctrl_down = false;
+                self.shift_down = false;
+                self.alt_down = false;
                 self.invalidate();
                 Some(LRESULT(0))
             }
@@ -255,7 +395,7 @@ impl Window {
             eprintln!("Dreamy: mesin gagal dinyalakan: {e:?}");
             return;
         }
-        self.tabs.push(Tab::new(String::from("https://www.bing.com")));
+        self.tabs.push(Tab::new(HOME_URL.to_string()));
     }
 
     pub fn drain_events(&mut self) {
@@ -297,7 +437,13 @@ impl Window {
             }
             Ev::Source(id, url, _) => {
                 if let Some(i) = self.tab_with_view(id) {
-                    self.tabs[i].set_url(url);
+                    // Data URL NTP tidak boleh bocor ke address bar.
+                    let display = if url.starts_with("data:text/html") {
+                        HOME_URL.to_string()
+                    } else {
+                        url
+                    };
+                    self.tabs[i].set_url(display);
                     if i == self.active {
                         self.invalidate();
                     }
@@ -309,7 +455,23 @@ impl Window {
                     self.invalidate();
                 }
             }
-            Ev::Loading(_) | Ev::Loaded(..) => {}
+            Ev::FocusBar(id) => {
+                if self.tab_with_view(id) == Some(self.active) && !self.shell.is_editing() {
+                    self.start_url_edit();
+                }
+            }
+            Ev::Loading(id) => {
+                if self.tab_with_view(id) == Some(self.active) {
+                    self.shell.set_loading(true);
+                    self.invalidate();
+                }
+            }
+            Ev::Loaded(id, _) => {
+                if self.tab_with_view(id) == Some(self.active) {
+                    self.shell.set_loading(false);
+                    self.invalidate();
+                }
+            }
             Ev::NewWindow(_, uri) => eprintln!("Dreamy: popup diblokir: {uri}"),
             Ev::Crash(id) => eprintln!("Dreamy: renderer view {id} mati"),
         }
@@ -348,7 +510,7 @@ impl Window {
             }
             None => return,
         };
-        self.mesin.go(id, &url);
+        self.mesin.go(id, &navigate_url(&url));
         self.layout_views();
         self.mesin.focus(id);
     }
@@ -398,13 +560,13 @@ impl Window {
         let Some(id) = self.active_view() else { return };
         let Some(url) = self.tabs.get(self.active).map(|t| t.url().to_string()) else { return };
         if !url.is_empty() {
-            self.mesin.go(id, &url);
+            self.mesin.go(id, &navigate_url(&url));
         }
     }
 
     fn go_home(&mut self) {
         if let Some(id) = self.active_view() {
-            self.mesin.go(id, "https://www.bing.com");
+            self.mesin.go(id, &navigate_url(HOME_URL));
         }
     }
 
@@ -433,7 +595,15 @@ impl Window {
 
     fn start_url_edit(&mut self) {
         let url = self.tabs.get(self.active).map(|t| t.url().to_string()).unwrap_or_default();
-        self.url_buffer = url;
+        // Di New Tab address bar mulai kosong (placeholder), seperti Brave.
+        self.url_buffer = if url == HOME_URL { String::new() } else { url };
+        // Klik pertama: select-all (ketikan mengganti URL lama, bukan menempel di ujungnya).
+        self.url_anchor = 0;
+        self.url_cursor = self.url_buffer.chars().count();
+        self.url_dragging = false;
+        self.ctrl_down = false;
+        self.shift_down = false;
+        self.alt_down = false;
         self.shell.set_editing(true);
         self.invalidate();
         let _ = unsafe { SetFocus(Some(self.hwnd)) };
@@ -442,10 +612,209 @@ impl Window {
     fn stop_url_edit(&mut self) {
         self.shell.set_editing(false);
         self.url_buffer.clear();
+        self.url_cursor = 0;
+        self.url_anchor = 0;
+        self.url_dragging = false;
+        self.ctrl_down = false;
+        self.shift_down = false;
+        self.alt_down = false;
         if let Some(id) = self.active_view() {
             self.mesin.focus(id);
         }
         self.invalidate();
+    }
+
+    fn cursor_byte(&self) -> usize {
+        self.url_buffer
+            .char_indices()
+            .nth(self.url_cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.url_buffer.len())
+    }
+
+    fn selection_range(&self) -> (usize, usize) {
+        (self.url_anchor.min(self.url_cursor), self.url_anchor.max(self.url_cursor))
+    }
+
+    fn has_selection(&self) -> bool {
+        self.url_anchor != self.url_cursor
+    }
+
+    fn selected_text(&self) -> String {
+        let (start, end) = self.selection_range();
+        let from = self.url_buffer.char_indices().nth(start).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        let to = self.url_buffer.char_indices().nth(end).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        self.url_buffer[from..to].to_string()
+    }
+
+    fn move_cursor(&mut self, delta: isize, extend: bool) {
+        if !extend && self.has_selection() {
+            // Tanpa Shift: panah pertama hanya memindah ke tepi seleksi.
+            self.url_cursor = if delta < 0 { self.selection_range().0 } else { self.selection_range().1 };
+            self.url_anchor = self.url_cursor;
+            return;
+        }
+        let count = self.url_buffer.chars().count();
+        self.url_cursor = (self.url_cursor as isize + delta).clamp(0, count as isize) as usize;
+        if !extend {
+            self.url_anchor = self.url_cursor;
+        }
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.insert_str(&ch.to_string());
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        self.delete_range();
+        let byte = self.cursor_byte();
+        self.url_buffer.insert_str(byte, text);
+        self.url_cursor += text.chars().count();
+        self.url_anchor = self.url_cursor;
+    }
+
+    fn delete_range(&mut self) {
+        if !self.has_selection() {
+            return;
+        }
+        let (start, end) = self.selection_range();
+        let from = self.url_buffer.char_indices().nth(start).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        let to = self.url_buffer.char_indices().nth(end).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        self.url_buffer.drain(from..to);
+        self.url_cursor = start;
+        self.url_anchor = start;
+    }
+
+    fn delete_before(&mut self) {
+        if self.has_selection() {
+            self.delete_range();
+            return;
+        }
+        if self.url_cursor == 0 {
+            return;
+        }
+        let Some((byte, ch)) = self.url_buffer.char_indices().nth(self.url_cursor - 1) else {
+            return;
+        };
+        self.url_buffer.drain(byte..byte + ch.len_utf8());
+        self.url_cursor -= 1;
+    }
+
+    fn delete_after(&mut self) {
+        if self.has_selection() {
+            self.delete_range();
+            return;
+        }
+        let Some((byte, ch)) = self.url_buffer.char_indices().nth(self.url_cursor) else {
+            return;
+        };
+        self.url_buffer.drain(byte..byte + ch.len_utf8());
+    }
+
+    fn move_word(&mut self, dir: isize, extend: bool) {
+        if !extend && self.has_selection() {
+            self.url_cursor = if dir < 0 { self.selection_range().0 } else { self.selection_range().1 };
+            self.url_anchor = self.url_cursor;
+            return;
+        }
+        self.url_cursor = if dir < 0 {
+            word_left(&self.url_buffer, self.url_cursor)
+        } else {
+            word_right(&self.url_buffer, self.url_cursor)
+        };
+        if !extend {
+            self.url_anchor = self.url_cursor;
+        }
+    }
+
+    fn delete_word_before(&mut self) {
+        if self.has_selection() {
+            self.delete_range();
+            return;
+        }
+        let target = word_left(&self.url_buffer, self.url_cursor);
+        if target == self.url_cursor {
+            return;
+        }
+        let from = self.url_buffer.char_indices().nth(target).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        let to = self.cursor_byte();
+        self.url_buffer.drain(from..to);
+        self.url_cursor = target;
+        self.url_anchor = target;
+    }
+
+    fn delete_word_after(&mut self) {
+        if self.has_selection() {
+            self.delete_range();
+            return;
+        }
+        let target = word_right(&self.url_buffer, self.url_cursor);
+        if target == self.url_cursor {
+            return;
+        }
+        let from = self.cursor_byte();
+        let to = self.url_buffer.char_indices().nth(target).map(|(i, _)| i).unwrap_or(self.url_buffer.len());
+        self.url_buffer.drain(from..to);
+        self.url_anchor = self.url_cursor;
+    }
+
+    fn copy_text(&self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * 2;
+        unsafe {
+            let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, bytes) else { return false };
+            let ptr = GlobalLock(hglobal);
+            if ptr.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+            let _ = GlobalUnlock(hglobal);
+            let result = OpenClipboard(Some(self.hwnd))
+                .and_then(|_| EmptyClipboard())
+                .and_then(|_| SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))))
+                .map(|_| ());
+            let _ = CloseClipboard();
+            if result.is_err() {
+                let _ = GlobalFree(hglobal);
+            }
+            result.is_ok()
+        }
+    }
+
+    fn paste_text(&self) -> Option<String> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+                return None;
+            }
+            OpenClipboard(Some(self.hwnd)).ok()?;
+            let result = (|| -> Option<String> {
+                let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+                let hglobal = HGLOBAL(handle.0);
+                let ptr = GlobalLock(hglobal);
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut units = Vec::new();
+                let mut i = 0usize;
+                while *(ptr as *const u16).add(i) != 0 {
+                    units.push(*(ptr as *const u16).add(i));
+                    i += 1;
+                }
+                let _ = GlobalUnlock(hglobal);
+                Some(
+                    String::from_utf16_lossy(&units)
+                        .chars()
+                        .map(|c| if c == '\r' || c == '\n' || c.is_control() { ' ' } else { c })
+                        .collect(),
+                )
+            })();
+            let _ = CloseClipboard();
+            result
+        }
     }
 
     fn invalidate(&self) {
@@ -482,6 +851,16 @@ impl Window {
         } else {
             self.tabs.get(self.active).map(|t| t.url().to_string()).unwrap_or_default()
         };
+        // New Tab: address bar kosong, bukan `about:newtab`.
+        let url_text = if url_text == HOME_URL { String::new() } else { url_text };
+        let (sel_a, sel_b) = self.selection_range();
+        let selected = self.has_selection();
+        self.shell.set_selected(selected);
+        let url_edit = if self.shell.is_editing() {
+            Some((selected, sel_b, sel_a))
+        } else {
+            None
+        };
         let tab_title = self.tabs.get(self.active).map(|t| t.title().to_string()).unwrap_or_default();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -498,11 +877,80 @@ impl Window {
                 })],
                 ..Default::default()
             });
-            self.shell.draw(&mut pass, &url_text, &tab_title);
+            self.shell.draw(&mut pass, &url_text, &tab_title, url_edit);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
     }
+}
+
+/// New Tab lokal: grid shortcut statis + kotak cari tengah (penempatan
+/// seperti Brave, tanpa stats/ads/news/VPN — itu bukan fitur privasi).
+/// Konten halaman, bukan UI shell: digambar WebView2, jadi tidak kena
+/// airspace seperti panel menu lama.
+const NTP_TEMPLATE: &str = r#"<!DOCTYPE html><html lang="id"><head><meta charset="utf-8"><title>New Tab</title><style>body{margin:0;min-height:100vh;color:#eee;font-family:"Segoe UI",Arial,sans-serif;background-color:#081a2e;background-image:radial-gradient(rgba(255,255,255,.7) 1px,transparent 1.3px),radial-gradient(rgba(255,255,255,.45) 1px,transparent 1.3px),radial-gradient(1200px 520px at 20% -10%,rgba(0,229,255,.38),transparent 60%),radial-gradient(1000px 460px at 80% -10%,rgba(124,58,237,.38),transparent 60%),radial-gradient(900px 420px at 50% 0%,rgba(45,212,191,.32),transparent 55%),linear-gradient(#081a2e,#0a2540 45%,#071626);background-size:90px 90px,140px 140px,auto,auto,auto,auto}main{max-width:720px;margin:14vh auto 40px;padding:0 24px;text-align:center}#clock{font-size:clamp(72px,14vw,110px);font-weight:300;line-height:1.1;letter-spacing:2px;margin:0}#sub{color:#cfe3f5;font-size:16px;margin:10px 0 36px}form{display:flex;gap:8px;max-width:560px;margin:0 auto}input{flex:1;padding:14px 20px;border-radius:28px;border:1px solid rgba(255,255,255,.25);background:rgba(10,20,35,.75);color:#eee;font-size:16px}button{padding:14px 22px;border-radius:28px;border:0;background:#2f6fed;color:#fff;font-size:16px;cursor:pointer}.grid{display:flex;flex-wrap:wrap;justify-content:center;gap:24px;margin-top:36px}.tile{display:block;width:84px;text-align:center;color:#eee;text-decoration:none;padding:14px 8px;border-radius:14px;background:rgba(10,20,35,.65);border:1px solid rgba(255,255,255,.08)}.tile:hover{background:rgba(30,45,65,.8)}.badge{display:inline-flex;width:48px;height:48px;border-radius:50%;align-items:center;justify-content:center;background:#2b3a4d;font-size:20px;font-weight:600}p.foot{margin-top:40px;color:rgba(255,255,255,.55);font-size:13px}</style></head><body><main><div id="clock">__CLOCK__</div><p id="sub">__GREETING__ &middot; __DATE__</p><form action="https://www.bing.com/search" method="get"><input name="q" placeholder="Cari atau masukkan alamat" autofocus><button type="submit">Cari</button></form><div class="grid"><a class="tile" href="https://www.google.com"><span class="badge">G</span><br>Google</a><a class="tile" href="https://www.youtube.com"><span class="badge">Y</span><br>YouTube</a><a class="tile" href="https://mail.google.com"><span class="badge">M</span><br>Gmail</a><a class="tile" href="https://www.bing.com"><span class="badge">B</span><br>Bing</a><a class="tile" href="https://github.com"><span class="badge">G</span><br>GitHub</a><a class="tile" href="https://en.wikipedia.org"><span class="badge">W</span><br>Wikipedia</a></div><p class="foot">Halaman awal Dreamy &mdash; shortcut statis, tanpa pelacak.</p><script>var HARI=['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];var BULAN=['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];function salam(j){return j>=5&&j<=10?'Selamat pagi':j<=15?'Selamat siang':j<=18?'Selamat sore':'Selamat malam';}function tick(){var d=new Date();var h=d.getHours();document.getElementById('clock').textContent=(h<10?'0':'')+h+':'+((d.getMinutes()<10?'0':'')+d.getMinutes());document.getElementById('sub').textContent=salam(h)+' - '+HARI[d.getDay()]+', '+d.getDate()+' '+BULAN[d.getMonth()]+' '+d.getFullYear();}tick();setInterval(tick,5000);</script></main></body></html>"#;
+
+const HARI_ID: [&str; 7] = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+const BULAN_ID: [&str; 12] = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+
+/// Batas ucapan (jam lokal): 05-10 pagi, 11-15 siang, 16-18 sore, selebihnya malam.
+fn greeting_for_hour(hour: u32) -> &'static str {
+    match hour {
+        5..=10 => "Selamat pagi",
+        11..=15 => "Selamat siang",
+        16..=18 => "Selamat sore",
+        _ => "Selamat malam",
+    }
+}
+
+/// (jam "HH:MM", ucapan, "Hari, tanggal Bulan tahun") untuk jam lokal sekarang.
+/// Jam awal saja; JS di halaman menghidupkannya tiap 5 detik.
+fn now_parts() -> Option<(String, String, String)> {
+    // windows 0.62: GetLocalTime (SystemInformation) mengembalikan SYSTEMTIME by value.
+    let st = unsafe { GetLocalTime() };
+    if st.wMonth == 0 || st.wMonth > 12 || st.wDayOfWeek > 6 {
+        return None;
+    }
+    Some((
+        format!("{:02}:{:02}", st.wHour, st.wMinute),
+        greeting_for_hour(st.wHour as u32).to_string(),
+        format!("{}, {} {} {}", HARI_ID[st.wDayOfWeek as usize], st.wDay, BULAN_ID[(st.wMonth as usize) - 1], st.wYear),
+    ))
+}
+
+/// `about:newtab` diterjemahkan ke data URL NTP; URL lain lewat apa adanya.
+fn navigate_url(url: &str) -> String {
+    if url == HOME_URL {
+        ntp_data_url()
+    } else {
+        url.to_string()
+    }
+}
+
+fn ntp_html() -> String {
+    let (clock, greeting, date) = now_parts()
+        .unwrap_or_else(|| ("00:00".to_string(), "Selamat malam".to_string(), String::new()));
+    NTP_TEMPLATE
+        .replace("__CLOCK__", &clock)
+        .replace("__GREETING__", &greeting)
+        .replace("__DATE__", &date)
+}
+
+fn ntp_data_url() -> String {
+    let mut out = String::from("data:text/html;charset=utf-8,");
+    for ch in ntp_html().chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push_str("%22"),
+            ' ' => out.push_str("%20"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn to_url(input: &str) -> Option<String> {
@@ -513,7 +961,73 @@ fn to_url(input: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     let has_scheme = lower.contains("://")
         || ["about:", "data:"].iter().any(|p| lower.starts_with(p));
-    Some(if has_scheme { s.to_string() } else { format!("https://{s}") })
+    if has_scheme {
+        return Some(s.to_string());
+    }
+    // Tanpa titik dan tanpa port: kata kunci, bukan domain -> cari (Bing).
+    if !s.contains('.') && !s.contains(':') {
+        return Some(format!("https://www.bing.com/search?q={}", encode_query(s)));
+    }
+    Some(format!("https://{s}"))
+}
+
+fn encode_query(s: &str) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// "Kata" = run alfanumerik; pemisah URL (`/ . - ? & = : #`) dilewati dulu,
+/// baru run kata — Ctrl+← dari awal kata langsung ke kata sebelumnya.
+fn word_left(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = cursor.min(chars.len());
+    while i > 0 && !chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    while i > 0 && chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    i
+}
+
+fn word_right(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = cursor.min(chars.len());
+    while i < chars.len() && !chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    i
+}
+
+/// Rentang kata alfanumerik pada karakter `idx` (double-click); pemisah -> kosong.
+fn word_range_at(text: &str, idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let mut start = idx.min(chars.len() - 1);
+    if !chars[start].is_alphanumeric() {
+        return (start, start);
+    }
+    while start > 0 && chars[start - 1].is_alphanumeric() {
+        start -= 1;
+    }
+    let mut end = start;
+    while end < chars.len() && chars[end].is_alphanumeric() {
+        end += 1;
+    }
+    (start, end)
 }
 
 fn point(l: LPARAM) -> (i32, i32) {
@@ -568,7 +1082,73 @@ unsafe fn show_menu(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::to_url;
+    use super::{greeting_for_hour, ntp_html, to_url, word_left, word_range_at, word_right, HOME_URL, navigate_url};
+
+    #[test]
+    fn word_nav_skips_separators_then_word() {
+        let s = "https://example.com/path";
+        assert_eq!(word_left(s, s.chars().count()), 20); // awal "path"
+        assert_eq!(word_left(s, 20), 8); // awal "example"
+        assert_eq!(word_left(s, 8), 0); // awal "https"
+        assert_eq!(word_right(s, 0), 5); // akhir "https"
+        assert_eq!(word_right(s, 5), 15); // akhir "example"
+        assert_eq!(word_right(s, 15), 19); // akhir "com"
+        assert_eq!(word_right(s, 19), s.chars().count());
+        assert_eq!(word_left("", 0), 0);
+        assert_eq!(word_right(s, 99), s.chars().count());
+    }
+
+    #[test]
+    fn word_range_selects_word_under_cursor() {
+        let s = "https://example.com/path";
+        assert_eq!(word_range_at(s, 10), (8, 15));
+        assert_eq!(word_range_at(s, 8), (8, 15));
+        assert_eq!(word_range_at(s, 15), (15, 15)); // pemisah '.'
+        assert_eq!(word_range_at(s, 99), (20, s.chars().count())); // kata terakhir
+    }
+
+    #[test]
+    fn greeting_boundaries() {
+        assert_eq!(greeting_for_hour(0), "Selamat malam");
+        assert_eq!(greeting_for_hour(4), "Selamat malam");
+        assert_eq!(greeting_for_hour(5), "Selamat pagi");
+        assert_eq!(greeting_for_hour(10), "Selamat pagi");
+        assert_eq!(greeting_for_hour(11), "Selamat siang");
+        assert_eq!(greeting_for_hour(15), "Selamat siang");
+        assert_eq!(greeting_for_hour(16), "Selamat sore");
+        assert_eq!(greeting_for_hour(18), "Selamat sore");
+        assert_eq!(greeting_for_hour(19), "Selamat malam");
+    }
+
+    #[test]
+    fn ntp_html_has_clock_and_live_script() {
+        let html = ntp_html();
+        assert!(html.contains("id=\"clock\""));
+        assert!(html.contains("setInterval(tick,5000)"));
+        assert!(!html.contains("__CLOCK__"));
+        assert!(!html.contains("__DATE__"));
+    }
+
+    #[test]
+    fn searches_when_input_is_not_a_domain() {
+        assert_eq!(
+            to_url("halo dunia").as_deref(),
+            Some("https://www.bing.com/search?q=halo%20dunia")
+        );
+        assert_eq!(
+            to_url("brave").as_deref(),
+            Some("https://www.bing.com/search?q=brave")
+        );
+    }
+
+    #[test]
+    fn ntp_maps_to_encoded_data_url() {
+        assert_eq!(navigate_url("https://example.test"), "https://example.test");
+        let data = navigate_url(HOME_URL);
+        assert!(data.starts_with("data:text/html;charset=utf-8,"));
+        assert!(!data.contains('<'));
+        assert!(data.contains("%3Ctitle%3ENew%20Tab"));
+    }
 
     #[test]
     fn adds_https_when_scheme_is_missing() {
