@@ -26,6 +26,7 @@ Current milestone = first `[~]`. Do not build out of sequence without an ADR.
       Rule: failure in 1–4 reopens M1 (`[~]`) before M2 work merges; item 5 findings are logged as follow-ups.
 - [~] **M2 — Tabs** (weeks 5–7)
       Multi-tab, middle-click, pinned, close/reopen, favicon, title.
+      Status: increment 1 (core) verified on laptop (new tab + `×` close; rest pending). Increment 2 (pinned) shipped — 40px pinned tabs at the left, double-click / Ctrl+Shift+P toggle, reorder, middle-click protected. Close-tab visibility bug fixed (`show_active` bypasses the `activate` same-index guard). Pending `build.ps1 -Test` + manual check of pinned and close-right-tab cases. Remaining: favicon (needs a design call: `FaviconChanged` + icon decode without a new image crate, R5).
 - [ ] **M3 — Privacy core** (weeks 6–8, parallel)
       Ad/tracker blocking, DoH, HTTPS-first, guest mode.
       Acceptance: clean YouTube/Spotify/news pages; DoH verified on the wire.
